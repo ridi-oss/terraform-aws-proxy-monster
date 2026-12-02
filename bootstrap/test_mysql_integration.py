@@ -1,4 +1,5 @@
 import os
+import re
 import ssl
 import unittest
 import uuid
@@ -52,26 +53,30 @@ class MysqlIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         client = cls.root(("SELECT SUBSTRING_INDEX(USER(), '@', -1)",))[0][0]
+        if not re.fullmatch(r"[0-9]{1,3}(\.[0-9]{1,3}){3}", client):
+            raise unittest.SkipTest(
+                f"the server sees this client as {client!r}, not an IPv4 address,"
+                " and a MySQL group's host_pattern must be IPv4"
+            )
         cls.host_pattern = client.split(".")[0] + ".%"
-        cls.log_settings = cls.root(
+        log_output, general_log = cls.root(
             ("SELECT @@GLOBAL.log_output, @@GLOBAL.general_log",)
         )[0]
+        cls.root((f"CREATE DATABASE {DB}",))
+        cls.addClassCleanup(cls.root, (f"DROP DATABASE {DB}",))
         cls.root(
-            (f"CREATE DATABASE {DB}",),
             (f"CREATE TABLE {DB}.orders (id int)",),
             (f"CREATE TABLE {DB}.orders__deprecated_1 (id int)",),
             (f"CREATE PROCEDURE {DB}.noop() BEGIN END",),
-            ("SET GLOBAL log_output = 'TABLE'",),
-            ("SET GLOBAL general_log = 'ON'",),
         )
-
-    @classmethod
-    def tearDownClass(cls):
-        log_output, general_log = cls.log_settings
-        cls.root(
+        cls.addClassCleanup(
+            cls.root,
             ("SET GLOBAL general_log = %s", (general_log,)),
             ("SET GLOBAL log_output = %s", (log_output,)),
-            (f"DROP DATABASE {DB}",),
+        )
+        cls.root(
+            ("SET GLOBAL log_output = 'TABLE'",),
+            ("SET GLOBAL general_log = 'ON'",),
         )
 
     def tearDown(self):
