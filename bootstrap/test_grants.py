@@ -233,6 +233,12 @@ class PostgresGrantsTest(unittest.TestCase):
                 )
                 self.assertTrue(self.committed)
 
+    def test_grant_read_rejects_a_row_kind_it_does_not_know(self):
+        cursor = MagicMock()
+        cursor.fetchall.return_value = [("function", "app", "f", None, "EXECUTE")]
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "'function'"):
+            bootstrap._postgres_grants(cursor, "pmproxy_rw", grant_sequences=False)
+
     def test_grants_fail_when_the_role_does_not_exist(self):
         for name, group in self.groups().items():
             with (

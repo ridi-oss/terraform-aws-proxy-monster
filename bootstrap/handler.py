@@ -928,6 +928,10 @@ def _postgres_grants(
                 held.add(
                     f"DEFAULT {privilege} ON {objects} FOR {name} IN {schema or '*'}"
                 )
+            case _:
+                raise BootstrapError(
+                    f"unexpected grant kind {kind!r} in the catalog read"
+                )
     return list(dict.fromkeys(grants)), held
 
 
