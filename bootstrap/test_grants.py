@@ -192,6 +192,33 @@ class MysqlGrantsTest(unittest.TestCase):
             revoke, next(i for i, s in enumerate(sql) if s.startswith("GRANT"))
         )
 
+    def test_rotation_reads_routine_grants_before_it_sets_the_password(self):
+        cursor = fake_cursor(user_exists=True)
+        connection = MagicMock()
+        connection.__enter__.return_value.cursor.return_value.__enter__.return_value = (
+            cursor
+        )
+        denied = bootstrap.pymysql.err.OperationalError(1142, "SELECT command denied")
+
+        def execute(sql, *args):
+            if "mysql.procs_priv" in sql:
+                raise denied
+
+        cursor.execute.side_effect = execute
+        with (
+            patch.object(bootstrap.pymysql, "connect", return_value=connection),
+            patch.object(bootstrap, "_tls_context", return_value=None),
+            self.assertRaises(bootstrap.pymysql.err.OperationalError),
+        ):
+            bootstrap._provision_mysql(
+                make_group(system_routines=["mysql.rds_kill"]),
+                "database.invalid",
+                3306,
+                MASTER,
+                bootstrap.Secret("test-password"),
+            )
+        self.assertFalse([s for s in statements(cursor) if "IDENTIFIED BY" in s])
+
 
 class PostgresGrantsTest(unittest.TestCase):
     def provision(self, group, password, user_exists=True):

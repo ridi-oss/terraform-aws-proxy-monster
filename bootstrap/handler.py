@@ -670,9 +670,8 @@ def _provision_mysql(
                 raise BootstrapError(
                     f"{user} does not exist; provision the group before re-granting it"
                 )
-            before = set(_mysql_grants(cursor, group))
-        else:
-            before = None
+        before = set(_mysql_grants(cursor, group))
+        if password is not None:
             cursor.execute(
                 f"CREATE USER IF NOT EXISTS {user_escaped} IDENTIFIED BY %s",
                 (password.reveal(),),
@@ -701,7 +700,7 @@ def _provision_mysql(
                 f"GRANT {', '.join(group.global_privileges)} ON *.* TO {user}"
             )
         grants = _mysql_grants(cursor, group)
-        added = [] if before is None else sorted(set(grants) - before)
+        added = [] if password is not None else sorted(set(grants) - before)
         return grants, drop_tables_skipped, added
 
 
