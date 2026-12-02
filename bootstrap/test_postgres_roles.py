@@ -522,8 +522,8 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.assertIn(
             "direct_test: SELECT", self.provision(group, master="direct_master")
         )
+        self.assert_master_keeps_only_its_admin_row()
         self.superuser(
-            "REVOKE app_owner FROM direct_master GRANTED BY direct_master",
             f"REVOKE SELECT ON direct_test.items FROM {group.username}",
             "ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA direct_test"
             f" REVOKE SELECT ON TABLES FROM {group.username}",
@@ -553,6 +553,18 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
             ],
         )
         self.assertEqual(self.grants(group, master="direct_master")[1], [])
+        self.assert_master_keeps_only_its_admin_row()
+
+    def assert_master_keeps_only_its_admin_row(self):
+        self.assertEqual(
+            self.query(
+                "SELECT pg_get_userbyid(grantor), admin_option, inherit_option,"
+                " set_option FROM pg_auth_members"
+                " WHERE roleid = 'app_owner'::regrole"
+                " AND member = 'direct_master'::regrole"
+            ),
+            [["postgres", True, False, False]],
+        )
 
     def test_grants_leave_a_locked_role_locked(self):
         for group, master in (

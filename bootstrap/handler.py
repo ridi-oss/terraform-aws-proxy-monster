@@ -120,10 +120,10 @@ POSTGRES_DEFAULT_ACL_OBJECTS = {
     "n": "SCHEMAS",
 }
 
-# Whether the master already holds a membership in a role directly, whatever that membership
-# inherits. pg_has_role reads the inherited privilege, which is the narrower question.
-POSTGRES_DIRECT_MEMBERSHIP_SQL = (
-    "SELECT 1 FROM pg_auth_members"
+# How many membership rows the master holds in a role directly (one per grantor since 16), whatever
+# they inherit. pg_has_role reads the inherited privilege, which is the narrower question.
+POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL = (
+    "SELECT count(*) FROM pg_auth_members"
     " WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = %s)"
     " AND member = (SELECT oid FROM pg_roles WHERE rolname = CURRENT_USER)"
 )
@@ -1217,13 +1217,14 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
         cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
         if cursor.fetchone()[0]:
             continue
-        # A NOINHERIT membership confers no USAGE, so this point is also reached with the membership
-        # already in place. GRANT then updates it rather than adding one, and revoking it at the end
-        # would delete what this run never created.
-        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_SQL, (owner,))
-        held = cursor.fetchone() is not None
+        # A NOINHERIT membership confers no USAGE, so this point is also reached with a row in place.
+        # GRANT updates a row of its own grantor but adds one beside another grantor's, so only a
+        # new row is this run's to revoke.
+        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
+        rows_before = cursor.fetchone()[0]
         cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
-        if not held:
+        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
+        if cursor.fetchone()[0] > rows_before:
             borrowed.append(owner)
     return borrowed
 
