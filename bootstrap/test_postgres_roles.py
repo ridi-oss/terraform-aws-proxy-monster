@@ -518,6 +518,7 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.assert_absent(group)
 
     def test_direct_grants_report_drift_to_a_master_that_is_not_superuser(self):
+        self.addCleanup(self.drop_master_self_grants)
         group = self.direct_group()
         self.assertIn(
             "direct_test: SELECT", self.provision(group, master="direct_master")
@@ -554,6 +555,62 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(self.grants(group, master="direct_master")[1], [])
         self.assert_master_keeps_only_its_admin_row()
+
+    def test_direct_provision_unwinds_owners_whose_admin_comes_through_another_role(
+        self,
+    ):
+        self.addCleanup(self.drop_master_self_grants)
+        self.superuser(
+            "CREATE ROLE chain_a NOLOGIN",
+            "CREATE ROLE chain_b NOLOGIN",
+            "CREATE ROLE chain_c NOLOGIN",
+            "CREATE ROLE chain_admin NOLOGIN",
+            "GRANT chain_a TO direct_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_b TO chain_a WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_c TO chain_admin WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_admin TO direct_master",
+            "CREATE SCHEMA chain_test AUTHORIZATION chain_a",
+            "CREATE TABLE chain_test.a_items (id int)",
+            "ALTER TABLE chain_test.a_items OWNER TO chain_a",
+            "CREATE TABLE chain_test.b_items (id int)",
+            "ALTER TABLE chain_test.b_items OWNER TO chain_b",
+            "CREATE TABLE chain_test.c_items (id int)",
+            "ALTER TABLE chain_test.c_items OWNER TO chain_c",
+            "GRANT USAGE ON SCHEMA chain_test TO direct_master WITH GRANT OPTION",
+        )
+        group = make_group(postgres_role=None, schemas=["chain_test"])
+
+        self.provision(group, master="direct_master")
+
+        for table in ("a_items", "b_items", "c_items"):
+            self.assertEqual(
+                self.query(
+                    "SELECT has_table_privilege(%s, %s, 'SELECT')",
+                    (group.username, f"chain_test.{table}"),
+                ),
+                [[True]],
+            )
+        self.assertEqual(
+            self.query(
+                "SELECT r.rolname, pg_get_userbyid(a.grantor), a.inherit_option"
+                " FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid"
+                " WHERE a.member = 'direct_master'::regrole"
+                " AND r.rolname LIKE 'chain%' ORDER BY 1"
+            ),
+            [["chain_a", "postgres", False], ["chain_admin", "postgres", True]],
+        )
+
+    def drop_master_self_grants(self):
+        self.superuser(
+            *(
+                f"REVOKE {role} FROM direct_master GRANTED BY {grantor}"
+                for role, grantor in self.query(
+                    "SELECT pg_get_userbyid(roleid), pg_get_userbyid(grantor)"
+                    " FROM pg_auth_members WHERE member = 'direct_master'::regrole"
+                    " AND grantor <> 'postgres'::regrole"
+                )
+            )
+        )
 
     def assert_master_keeps_only_its_admin_row(self):
         self.assertEqual(

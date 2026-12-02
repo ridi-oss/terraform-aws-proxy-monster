@@ -892,7 +892,7 @@ def _provision_postgres(
                             f' GRANT USAGE ON SEQUENCES TO "{username}"'
                         )
                 # Unwind only what this run added, so a pre-existing membership survives.
-                for owner in borrowed:
+                for owner in reversed(borrowed):
                     cursor.execute(f"REVOKE {_quote_ident(owner)} FROM CURRENT_USER")
             grants, after = _postgres_grants(cursor, username, grant_sequences)
             connection.commit()
