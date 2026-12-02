@@ -1218,8 +1218,8 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
         if cursor.fetchone()[0]:
             continue
         # A NOINHERIT membership confers no USAGE, so this point is also reached with a row in place.
-        # GRANT updates a row of its own grantor but adds one beside another grantor's, so only a
-        # new row is this run's to revoke.
+        # GRANT leaves a row of its own grantor unchanged but adds one beside another grantor's, so
+        # only a new row is this run's to revoke.
         cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
         rows_before = cursor.fetchone()[0]
         cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
