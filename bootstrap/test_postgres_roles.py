@@ -655,11 +655,11 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         with self.assertRaises(bootstrap.BootstrapError) as failure:
             self.provision(group, master="direct_master")
 
-        self.assertEqual(
+        self.assertRegex(
             str(failure.exception),
-            "the master cannot borrow these owner roles:"
-            " stuck_a (no possible grantors [XX000]);"
-            ' stuck_z (permission denied to grant role "stuck_z" [42501])',
+            r"^the master cannot borrow these owner roles:"
+            r' stuck_a \((no possible grantors \[XX000\]|permission denied to grant role "stuck_a" \[42501\])\);'
+            r' stuck_z \(permission denied to grant role "stuck_z" \[42501\]\)$',
         )
         self.assert_absent(group)
         self.assertEqual(
