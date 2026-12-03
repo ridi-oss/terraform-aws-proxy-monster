@@ -622,11 +622,55 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         )
         group = make_group(postgres_role=None, schemas=["reach_test"])
 
-        with self.assertRaises(pg8000.dbapi.DatabaseError) as failure:
+        with self.assertRaises(bootstrap.BootstrapError) as failure:
             self.provision(group, master="direct_master")
 
-        self.assertEqual(failure.exception.args[0]["C"], "42501")
+        self.assertEqual(
+            str(failure.exception),
+            "the master cannot borrow these owner roles:"
+            ' reach_owner (permission denied to grant role "reach_owner" [42501])',
+        )
         self.assert_absent(group)
+
+    def test_direct_provision_names_every_owner_it_could_not_borrow(self):
+        self.superuser(
+            "CREATE ROLE stuck_a NOLOGIN",
+            "CREATE ROLE stuck_z NOLOGIN",
+            "GRANT stuck_z TO direct_master WITH INHERIT FALSE, SET FALSE",
+            "GRANT stuck_a TO stuck_z WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "CREATE SCHEMA stuck_test AUTHORIZATION stuck_z",
+            "CREATE TABLE stuck_test.a_items (id int)",
+            "ALTER TABLE stuck_test.a_items OWNER TO stuck_a",
+            "CREATE TABLE stuck_test.z_items (id int)",
+            "ALTER TABLE stuck_test.z_items OWNER TO stuck_z",
+            "GRANT USAGE ON SCHEMA stuck_test TO direct_master WITH GRANT OPTION",
+        )
+        self.addCleanup(
+            self.superuser,
+            "DROP OWNED BY stuck_a, stuck_z CASCADE",
+            "DROP ROLE stuck_a, stuck_z",
+        )
+        group = make_group(postgres_role=None, schemas=["stuck_test"])
+
+        with self.assertRaises(bootstrap.BootstrapError) as failure:
+            self.provision(group, master="direct_master")
+
+        self.assertEqual(
+            str(failure.exception),
+            "the master cannot borrow these owner roles:"
+            " stuck_a (no possible grantors [XX000]);"
+            ' stuck_z (permission denied to grant role "stuck_z" [42501])',
+        )
+        self.assert_absent(group)
+        self.assertEqual(
+            self.query(
+                "SELECT r.rolname, pg_get_userbyid(a.grantor), a.inherit_option"
+                " FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid"
+                " WHERE a.member = 'direct_master'::regrole"
+                " AND r.rolname LIKE 'stuck%' ORDER BY 1"
+            ),
+            [["stuck_z", "postgres", False]],
+        )
 
     def drop_master_self_grants(self):
         self.superuser(

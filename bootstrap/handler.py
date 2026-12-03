@@ -1210,14 +1210,12 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
 
     A GRANT expands per relation and each one is checked against its own owner, so a master that
     owns none of them (any external target, where the DB predates proxy-monster) grants nothing
-    without this. Borrowing needs ADMIN OPTION on the role, which is the master's real bar, and an
-    owner whose ADMIN comes through another owner is retried once that one is borrowed. The list
-    comes back in borrow order, so unwinding it backwards keeps every REVOKE's ADMIN in place.
+    without this. Borrowing needs ADMIN OPTION on the role, which is the master's real bar.
     """
     borrowed = []
     pending = sorted(owners)
     while pending:
-        refused = []
+        refusals = {}
         for owner in pending:
             cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
             if cursor.fetchone()[0]:
@@ -1227,28 +1225,38 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
             # grantor's, so only a new row is this run's to revoke.
             cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
             rows_before = cursor.fetchone()[0]
-            if not _try_borrow(cursor, owner):
-                refused.append(owner)
+            refusal = _try_borrow(cursor, owner)
+            if refusal is not None:
+                refusals[owner] = refusal
                 continue
             cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
             if cursor.fetchone()[0] > rows_before:
                 borrowed.append(owner)
-        if refused == pending:
-            cursor.execute(f"GRANT {_quote_ident(refused[0])} TO CURRENT_USER")
-        pending = refused
+        if len(refusals) == len(pending):
+            raise BootstrapError(
+                "the master cannot borrow these owner roles: "
+                + "; ".join(f"{owner} ({why})" for owner, why in refusals.items())
+            )
+        pending = list(refusals)
     return borrowed
 
 
-def _try_borrow(cursor: Any, owner: str) -> bool:
-    """GRANT the owner to the master, or undo the attempt so a later pass can retry it."""
+def _try_borrow(cursor: Any, owner: str) -> str | None:
+    """GRANT the owner to the master, or undo the attempt and return why the server refused it."""
+    refusal = None
     cursor.execute("SAVEPOINT borrow_role")
     try:
         cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
-    except pg8000.dbapi.DatabaseError:
+    except pg8000.dbapi.DatabaseError as exc:
         cursor.execute("ROLLBACK TO SAVEPOINT borrow_role")
-        return False
+        detail = exc.args[0] if exc.args else None
+        refusal = (
+            f"{detail.get('M')} [{detail.get('C')}]"
+            if isinstance(detail, dict)
+            else str(exc)
+        )
     cursor.execute("RELEASE SAVEPOINT borrow_role")
-    return True
+    return refusal
 
 
 def _publish(group: Group, password: Secret) -> list[str]:
