@@ -564,25 +564,34 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
             "CREATE ROLE chain_a NOLOGIN",
             "CREATE ROLE chain_b NOLOGIN",
             "CREATE ROLE chain_c NOLOGIN",
+            "CREATE ROLE chain_d NOLOGIN",
             "CREATE ROLE chain_admin NOLOGIN",
-            "GRANT chain_a TO direct_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
-            "GRANT chain_b TO chain_a WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_b TO direct_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_a TO chain_b WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_d TO chain_b WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
             "GRANT chain_c TO chain_admin WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
             "GRANT chain_admin TO direct_master",
-            "CREATE SCHEMA chain_test AUTHORIZATION chain_a",
+            "CREATE SCHEMA chain_test AUTHORIZATION chain_b",
             "CREATE TABLE chain_test.a_items (id int)",
             "ALTER TABLE chain_test.a_items OWNER TO chain_a",
             "CREATE TABLE chain_test.b_items (id int)",
             "ALTER TABLE chain_test.b_items OWNER TO chain_b",
             "CREATE TABLE chain_test.c_items (id int)",
             "ALTER TABLE chain_test.c_items OWNER TO chain_c",
+            "CREATE TABLE chain_test.d_items (id int)",
+            "ALTER TABLE chain_test.d_items OWNER TO chain_d",
             "GRANT USAGE ON SCHEMA chain_test TO direct_master WITH GRANT OPTION",
+        )
+        self.addCleanup(
+            self.superuser,
+            "DROP OWNED BY chain_a, chain_b, chain_c, chain_d, chain_admin CASCADE",
+            "DROP ROLE chain_a, chain_b, chain_c, chain_d, chain_admin",
         )
         group = make_group(postgres_role=None, schemas=["chain_test"])
 
         self.provision(group, master="direct_master")
 
-        for table in ("a_items", "b_items", "c_items"):
+        for table in ("a_items", "b_items", "c_items", "d_items"):
             self.assertEqual(
                 self.query(
                     "SELECT has_table_privilege(%s, %s, 'SELECT')",
@@ -597,8 +606,27 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
                 " WHERE a.member = 'direct_master'::regrole"
                 " AND r.rolname LIKE 'chain%' ORDER BY 1"
             ),
-            [["chain_a", "postgres", False], ["chain_admin", "postgres", True]],
+            [["chain_admin", "postgres", True], ["chain_b", "postgres", False]],
         )
+
+    def test_direct_provision_fails_on_an_owner_no_route_lets_it_borrow(self):
+        self.superuser(
+            "CREATE ROLE reach_owner NOLOGIN",
+            "CREATE SCHEMA reach_test AUTHORIZATION reach_owner",
+            "CREATE TABLE reach_test.items (id int)",
+            "ALTER TABLE reach_test.items OWNER TO reach_owner",
+            "GRANT USAGE ON SCHEMA reach_test TO direct_master WITH GRANT OPTION",
+        )
+        self.addCleanup(
+            self.superuser, "DROP OWNED BY reach_owner CASCADE", "DROP ROLE reach_owner"
+        )
+        group = make_group(postgres_role=None, schemas=["reach_test"])
+
+        with self.assertRaises(pg8000.dbapi.DatabaseError) as failure:
+            self.provision(group, master="direct_master")
+
+        self.assertEqual(failure.exception.args[0]["C"], "42501")
+        self.assert_absent(group)
 
     def drop_master_self_grants(self):
         self.superuser(

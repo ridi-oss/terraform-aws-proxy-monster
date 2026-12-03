@@ -1210,23 +1210,45 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
 
     A GRANT expands per relation and each one is checked against its own owner, so a master that
     owns none of them (any external target, where the DB predates proxy-monster) grants nothing
-    without this. Borrowing needs ADMIN OPTION on the role, which is the master's real bar.
+    without this. Borrowing needs ADMIN OPTION on the role, which is the master's real bar, and an
+    owner whose ADMIN comes through another owner is retried once that one is borrowed. The list
+    comes back in borrow order, so unwinding it backwards keeps every REVOKE's ADMIN in place.
     """
     borrowed = []
-    for owner in sorted(owners):
-        cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
-        if cursor.fetchone()[0]:
-            continue
-        # A NOINHERIT membership confers no USAGE, so this point is also reached with a row in place.
-        # GRANT leaves a row of its own grantor unchanged but adds one beside another grantor's, so
-        # only a new row is this run's to revoke.
-        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
-        rows_before = cursor.fetchone()[0]
-        cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
-        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
-        if cursor.fetchone()[0] > rows_before:
-            borrowed.append(owner)
+    pending = sorted(owners)
+    while pending:
+        refused = []
+        for owner in pending:
+            cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
+            if cursor.fetchone()[0]:
+                continue
+            # A NOINHERIT membership confers no USAGE, so this point is also reached with a row
+            # in place. GRANT leaves a row of its own grantor unchanged but adds one beside another
+            # grantor's, so only a new row is this run's to revoke.
+            cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
+            rows_before = cursor.fetchone()[0]
+            if not _try_borrow(cursor, owner):
+                refused.append(owner)
+                continue
+            cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
+            if cursor.fetchone()[0] > rows_before:
+                borrowed.append(owner)
+        if refused == pending:
+            cursor.execute(f"GRANT {_quote_ident(refused[0])} TO CURRENT_USER")
+        pending = refused
     return borrowed
+
+
+def _try_borrow(cursor: Any, owner: str) -> bool:
+    """GRANT the owner to the master, or undo the attempt so a later pass can retry it."""
+    cursor.execute("SAVEPOINT borrow_role")
+    try:
+        cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
+    except pg8000.dbapi.DatabaseError:
+        cursor.execute("ROLLBACK TO SAVEPOINT borrow_role")
+        return False
+    cursor.execute("RELEASE SAVEPOINT borrow_role")
+    return True
 
 
 def _publish(group: Group, password: Secret) -> list[str]:
