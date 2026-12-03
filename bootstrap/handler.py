@@ -120,10 +120,10 @@ POSTGRES_DEFAULT_ACL_OBJECTS = {
     "n": "SCHEMAS",
 }
 
-# Whether the master already holds a membership in a role directly, whatever that membership
-# inherits. pg_has_role reads the inherited privilege, which is the narrower question.
-POSTGRES_DIRECT_MEMBERSHIP_SQL = (
-    "SELECT 1 FROM pg_auth_members"
+# How many membership rows the master holds in a role directly (one per grantor since 16), whatever
+# they inherit. pg_has_role reads the inherited privilege, which is the narrower question.
+POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL = (
+    "SELECT count(*) FROM pg_auth_members"
     " WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = %s)"
     " AND member = (SELECT oid FROM pg_roles WHERE rolname = CURRENT_USER)"
 )
@@ -892,7 +892,7 @@ def _provision_postgres(
                             f' GRANT USAGE ON SEQUENCES TO "{username}"'
                         )
                 # Unwind only what this run added, so a pre-existing membership survives.
-                for owner in borrowed:
+                for owner in reversed(borrowed):
                     cursor.execute(f"REVOKE {_quote_ident(owner)} FROM CURRENT_USER")
             grants, after = _postgres_grants(cursor, username, grant_sequences)
             connection.commit()
@@ -1213,19 +1213,50 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
     without this. Borrowing needs ADMIN OPTION on the role, which is the master's real bar.
     """
     borrowed = []
-    for owner in sorted(owners):
-        cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
-        if cursor.fetchone()[0]:
-            continue
-        # A NOINHERIT membership confers no USAGE, so this point is also reached with the membership
-        # already in place. GRANT then updates it rather than adding one, and revoking it at the end
-        # would delete what this run never created.
-        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_SQL, (owner,))
-        held = cursor.fetchone() is not None
-        cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
-        if not held:
-            borrowed.append(owner)
+    pending = sorted(owners)
+    while pending:
+        refusals = {}
+        for owner in pending:
+            cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
+            if cursor.fetchone()[0]:
+                continue
+            # A NOINHERIT membership confers no USAGE, so this point is also reached with a row
+            # in place. GRANT leaves a row of its own grantor unchanged but adds one beside another
+            # grantor's, so only a new row is this run's to revoke.
+            cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
+            rows_before = cursor.fetchone()[0]
+            refusal = _try_borrow(cursor, owner)
+            if refusal is not None:
+                refusals[owner] = refusal
+                continue
+            cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_ROWS_SQL, (owner,))
+            if cursor.fetchone()[0] > rows_before:
+                borrowed.append(owner)
+        if len(refusals) == len(pending):
+            raise BootstrapError(
+                "the master cannot borrow these owner roles: "
+                + "; ".join(f"{owner} ({why})" for owner, why in refusals.items())
+            )
+        pending = list(refusals)
     return borrowed
+
+
+def _try_borrow(cursor: Any, owner: str) -> str | None:
+    """GRANT the owner to the master, or undo the attempt and return why the server refused it."""
+    refusal = None
+    cursor.execute("SAVEPOINT borrow_role")
+    try:
+        cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
+    except pg8000.dbapi.DatabaseError as exc:
+        cursor.execute("ROLLBACK TO SAVEPOINT borrow_role")
+        detail = exc.args[0] if exc.args else None
+        refusal = (
+            f"{detail.get('M')} [{detail.get('C')}]"
+            if isinstance(detail, dict)
+            else str(exc)
+        )
+    cursor.execute("RELEASE SAVEPOINT borrow_role")
+    return refusal
 
 
 def _publish(group: Group, password: Secret) -> list[str]:
