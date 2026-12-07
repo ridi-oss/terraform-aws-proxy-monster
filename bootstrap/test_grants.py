@@ -2,6 +2,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import MagicMock, mock_open, patch
 
+import pg8000.dbapi
+
 with patch(
     "builtins.open",
     mock_open(read_data='{"secret_prefix": "", "ecs_cluster": "", "groups": {}}'),
@@ -286,6 +288,56 @@ class PostgresGrantsTest(unittest.TestCase):
                         if s.startswith("ALTER ROLE") and "SCRAM-SHA-256$" in s
                     ]
                 )
+
+
+class BorrowCursor:
+    def __init__(self, usable, errors):
+        self.usable = usable
+        self.errors = errors
+        self.sql = []
+        self.parameters: tuple = ()
+
+    def execute(self, sql, parameters=()):
+        self.sql.append(sql)
+        self.parameters = parameters
+        for owner, detail in self.errors.items():
+            if sql.startswith("GRANT") and owner in sql:
+                raise pg8000.dbapi.DatabaseError(detail)
+
+    def fetchone(self):
+        if "pg_has_role" in self.sql[-1]:
+            return (self.parameters[0] in self.usable,)
+        return (0,)
+
+    def grants(self):
+        return [s for s in self.sql if s.startswith("GRANT")]
+
+
+class PostgresBorrowTest(unittest.TestCase):
+    def test_an_owner_already_usable_does_not_buy_a_refused_owner_a_second_grant(
+        self,
+    ):
+        cursor = BorrowCursor(
+            usable={"usable"},
+            errors={
+                "refused": {
+                    "C": "42501",
+                    "M": 'permission denied to grant role "refused"',
+                }
+            },
+        )
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "refused"):
+            bootstrap._borrow_roles(cursor, {"usable", "refused"})
+        self.assertEqual(len(cursor.grants()), 1)
+
+    def test_an_error_that_is_not_a_refusal_is_raised_as_it_came(self):
+        detail = {"C": "55P03", "M": "canceling statement due to lock timeout"}
+        cursor = BorrowCursor(usable=set(), errors={"busy": detail})
+        with self.assertRaises(pg8000.dbapi.DatabaseError) as failure:
+            bootstrap._borrow_roles(cursor, {"busy", "other"})
+        self.assertEqual(failure.exception.args[0], detail)
+        self.assertEqual(len(cursor.grants()), 1)
+        self.assertNotIn("ROLLBACK TO SAVEPOINT borrow_role", cursor.sql)
 
 
 if __name__ == "__main__":
