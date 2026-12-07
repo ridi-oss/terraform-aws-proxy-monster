@@ -280,6 +280,73 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
             [[True, False, False]],
         )
 
+    def test_created_schema_leaves_no_membership_when_admin_comes_through_another_role(
+        self,
+    ):
+        suffix = uuid.uuid4().hex[:8]
+        owner, admin = f"via_owner_{suffix}", f"via_admin_{suffix}"
+        self.superuser(
+            f"CREATE ROLE {owner} NOLOGIN",
+            f"CREATE ROLE {admin} NOLOGIN",
+            f"GRANT {owner} TO {admin} WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            f"GRANT {admin} TO bootstrap_master",
+        )
+        self.addCleanup(
+            self.superuser,
+            f"DROP OWNED BY {owner}, {admin} CASCADE",
+            f"DROP ROLE {owner}, {admin}",
+        )
+        group = make_group(
+            postgres_role=owner, postgres_role_create=True, schemas=[f"via_{suffix}"]
+        )
+
+        self.provision(group)
+
+        self.assertEqual(
+            self.query(
+                "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = %s",
+                (f"via_{suffix}",),
+            ),
+            [[owner]],
+        )
+        self.assertEqual(self.master_rows_in(owner), [])
+
+    def test_created_schema_restores_the_membership_row_it_turned_set_on_in(self):
+        suffix = uuid.uuid4().hex[:8]
+        owner = f"kept_owner_{suffix}"
+        self.superuser(
+            f"CREATE ROLE {owner} NOLOGIN",
+            f"GRANT {owner} TO bootstrap_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+        )
+        self.addCleanup(
+            self.superuser, f"DROP OWNED BY {owner} CASCADE", f"DROP ROLE {owner}"
+        )
+        with self.connect("bootstrap_master") as connection:
+            connection.cursor().execute(
+                f"GRANT {owner} TO bootstrap_master WITH INHERIT TRUE, SET FALSE"
+            )
+            connection.commit()
+        rows = [
+            ["bootstrap_master", False, True, False],
+            ["postgres", True, False, False],
+        ]
+        self.assertEqual(self.master_rows_in(owner), rows)
+        group = make_group(
+            postgres_role=owner, postgres_role_create=True, schemas=[f"kept_{suffix}"]
+        )
+
+        self.assertIn(f"CREATE SCHEMA kept_{suffix} OWNER {owner}", self.provision(group))
+
+        self.assertEqual(self.master_rows_in(owner), rows)
+
+    def master_rows_in(self, role):
+        return self.query(
+            "SELECT pg_get_userbyid(grantor), admin_option, inherit_option, set_option"
+            " FROM pg_auth_members WHERE roleid = %s::regrole"
+            " AND member = 'bootstrap_master'::regrole ORDER BY 1",
+            (role,),
+        )
+
     def test_created_owner_role_gets_no_database_privilege_unless_listed(self):
         suffix = uuid.uuid4().hex[:8]
         group = make_group(
@@ -435,7 +502,6 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
             "ALTER TABLE direct_test.items OWNER TO app_owner",
             "CREATE TABLE IF NOT EXISTS direct_test.others (id int)",
             "ALTER TABLE direct_test.others OWNER TO app_owner",
-            "GRANT USAGE ON SCHEMA direct_test TO direct_master WITH GRANT OPTION",
         )
         return make_group(postgres_role=None, schemas=["direct_test"])
 
@@ -518,21 +584,18 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.assert_absent(group)
 
     def test_direct_grants_report_drift_to_a_master_that_is_not_superuser(self):
+        self.addCleanup(self.drop_master_self_grants)
         group = self.direct_group()
         self.assertIn(
             "direct_test: SELECT", self.provision(group, master="direct_master")
         )
+        self.assert_master_keeps_only_its_admin_row()
         self.superuser(
-            "REVOKE app_owner FROM direct_master GRANTED BY direct_master",
             f"REVOKE SELECT ON direct_test.items FROM {group.username}",
             "ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA direct_test"
             f" REVOKE SELECT ON TABLES FROM {group.username}",
+            f"REVOKE USAGE ON SCHEMA direct_test FROM {group.username}",
         )
-        with self.connect("direct_master") as connection:
-            connection.cursor().execute(
-                f"REVOKE USAGE ON SCHEMA direct_test FROM {group.username}"
-            )
-            connection.commit()
         self.assertEqual(
             self.query(
                 "SELECT has_schema_privilege(%s, 'direct_test', 'USAGE')",
@@ -553,6 +616,225 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
             ],
         )
         self.assertEqual(self.grants(group, master="direct_master")[1], [])
+        self.assert_master_keeps_only_its_admin_row()
+
+    def test_direct_provision_strips_a_membership_another_grantor_recorded(self):
+        self.addCleanup(self.drop_master_self_grants)
+        group = self.direct_group()
+        self.provision(group, master="direct_master")
+        self.superuser(
+            "CREATE ROLE strip_grantor NOLOGIN",
+            "GRANT app_owner TO strip_grantor WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT strip_grantor TO direct_master",
+            f"GRANT app_owner TO {group.username} GRANTED BY strip_grantor",
+        )
+        self.addCleanup(
+            self.superuser,
+            f"REVOKE app_owner FROM {group.username} GRANTED BY strip_grantor",
+            "DROP ROLE strip_grantor",
+        )
+        self.assertEqual(self.memberships(group), [["app_owner"]])
+
+        self.provision(group, master="direct_master")
+
+        self.assertEqual(self.memberships(group), [])
+        self.assert_master_keeps_only_its_admin_row()
+
+    def test_direct_provision_fails_on_a_membership_it_cannot_strip(self):
+        self.addCleanup(self.drop_master_self_grants)
+        group = self.direct_group()
+        self.provision(group, master="direct_master")
+        stored = self.stored_password(group)
+        self.superuser(f"GRANT app_owner TO {group.username}")
+        self.addCleanup(self.superuser, f"REVOKE app_owner FROM {group.username}")
+
+        with self.assertRaises(pg8000.dbapi.DatabaseError) as failure:
+            self.provision(group, master="direct_master", password="rotated-password")
+
+        self.assertEqual(
+            failure.exception.args[0]["M"],
+            'permission denied to revoke privileges granted by role "postgres"',
+        )
+        self.assertEqual(self.memberships(group), [["app_owner"]])
+        self.assertEqual(self.stored_password(group), stored)
+
+    def test_direct_provision_unwinds_owners_whose_admin_comes_through_another_role(
+        self,
+    ):
+        self.addCleanup(self.drop_master_self_grants)
+        self.superuser(
+            "CREATE ROLE chain_a NOLOGIN",
+            "CREATE ROLE chain_b NOLOGIN",
+            "CREATE ROLE chain_c NOLOGIN",
+            "CREATE ROLE chain_d NOLOGIN",
+            "CREATE ROLE chain_admin NOLOGIN",
+            "GRANT chain_b TO direct_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_a TO chain_b WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_d TO chain_b WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_c TO chain_admin WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT chain_admin TO direct_master",
+            "CREATE SCHEMA chain_test AUTHORIZATION chain_b",
+            "CREATE TABLE chain_test.a_items (id int)",
+            "ALTER TABLE chain_test.a_items OWNER TO chain_a",
+            "CREATE TABLE chain_test.b_items (id int)",
+            "ALTER TABLE chain_test.b_items OWNER TO chain_b",
+            "CREATE TABLE chain_test.c_items (id int)",
+            "ALTER TABLE chain_test.c_items OWNER TO chain_c",
+            "CREATE TABLE chain_test.d_items (id int)",
+            "ALTER TABLE chain_test.d_items OWNER TO chain_d",
+        )
+        self.addCleanup(
+            self.superuser,
+            "DROP OWNED BY chain_a, chain_b, chain_c, chain_d, chain_admin CASCADE",
+            "DROP ROLE chain_a, chain_b, chain_c, chain_d, chain_admin",
+        )
+        group = make_group(postgres_role=None, schemas=["chain_test"])
+
+        self.provision(group, master="direct_master")
+
+        for table in ("a_items", "b_items", "c_items", "d_items"):
+            self.assertEqual(
+                self.query(
+                    "SELECT has_table_privilege(%s, %s, 'SELECT')",
+                    (group.username, f"chain_test.{table}"),
+                ),
+                [[True]],
+            )
+        self.assertEqual(
+            self.query(
+                "SELECT r.rolname, pg_get_userbyid(a.grantor), a.inherit_option"
+                " FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid"
+                " WHERE a.member = 'direct_master'::regrole"
+                " AND r.rolname LIKE 'chain%' ORDER BY 1"
+            ),
+            [["chain_admin", "postgres", True], ["chain_b", "postgres", False]],
+        )
+
+    def test_direct_provision_borrows_across_schemas_before_it_unwinds(self):
+        self.addCleanup(self.drop_master_self_grants)
+        self.superuser(
+            "CREATE ROLE span_app NOLOGIN",
+            "CREATE ROLE span_shared NOLOGIN",
+            "GRANT span_app TO direct_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT span_shared TO span_app WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "CREATE SCHEMA span_one AUTHORIZATION span_app",
+            "CREATE TABLE span_one.items (id int)",
+            "ALTER TABLE span_one.items OWNER TO span_app",
+            "CREATE SCHEMA span_two AUTHORIZATION span_shared",
+            "CREATE TABLE span_two.items (id int)",
+            "ALTER TABLE span_two.items OWNER TO span_shared",
+        )
+        self.addCleanup(
+            self.superuser,
+            "DROP OWNED BY span_app, span_shared CASCADE",
+            "DROP ROLE span_app, span_shared",
+        )
+        group = make_group(postgres_role=None, schemas=["span_one", "span_two"])
+
+        self.provision(group, master="direct_master")
+
+        for schema in ("span_one", "span_two"):
+            self.assertEqual(
+                self.query(
+                    "SELECT has_schema_privilege(%s, %s, 'USAGE'),"
+                    " has_table_privilege(%s, %s, 'SELECT')",
+                    (group.username, schema, group.username, f"{schema}.items"),
+                ),
+                [[True, True]],
+            )
+        self.assertEqual(
+            self.query(
+                "SELECT r.rolname, pg_get_userbyid(a.grantor), a.inherit_option"
+                " FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid"
+                " WHERE a.member = 'direct_master'::regrole"
+                " AND r.rolname LIKE 'span%' ORDER BY 1"
+            ),
+            [["span_app", "postgres", False]],
+        )
+
+    def test_direct_provision_fails_on_an_owner_no_route_lets_it_borrow(self):
+        self.superuser(
+            "CREATE ROLE reach_owner NOLOGIN",
+            "CREATE SCHEMA reach_test AUTHORIZATION reach_owner",
+            "CREATE TABLE reach_test.items (id int)",
+            "ALTER TABLE reach_test.items OWNER TO reach_owner",
+        )
+        self.addCleanup(
+            self.superuser, "DROP OWNED BY reach_owner CASCADE", "DROP ROLE reach_owner"
+        )
+        group = make_group(postgres_role=None, schemas=["reach_test"])
+
+        with self.assertRaises(bootstrap.BootstrapError) as failure:
+            self.provision(group, master="direct_master")
+
+        self.assertEqual(
+            str(failure.exception),
+            "the master cannot borrow these owner roles:"
+            ' reach_owner (permission denied to grant role "reach_owner" [42501])',
+        )
+        self.assert_absent(group)
+
+    def test_direct_provision_names_every_owner_it_could_not_borrow(self):
+        self.superuser(
+            "CREATE ROLE stuck_a NOLOGIN",
+            "CREATE ROLE stuck_z NOLOGIN",
+            "GRANT stuck_z TO direct_master WITH INHERIT FALSE, SET FALSE",
+            "GRANT stuck_a TO stuck_z WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "CREATE SCHEMA stuck_test AUTHORIZATION stuck_z",
+            "CREATE TABLE stuck_test.a_items (id int)",
+            "ALTER TABLE stuck_test.a_items OWNER TO stuck_a",
+            "CREATE TABLE stuck_test.z_items (id int)",
+            "ALTER TABLE stuck_test.z_items OWNER TO stuck_z",
+        )
+        self.addCleanup(
+            self.superuser,
+            "DROP OWNED BY stuck_a, stuck_z CASCADE",
+            "DROP ROLE stuck_a, stuck_z",
+        )
+        group = make_group(postgres_role=None, schemas=["stuck_test"])
+
+        with self.assertRaises(bootstrap.BootstrapError) as failure:
+            self.provision(group, master="direct_master")
+
+        self.assertRegex(
+            str(failure.exception),
+            r"^the master cannot borrow these owner roles:"
+            r' stuck_a \((no possible grantors \[XX000\]|permission denied to grant role "stuck_a" \[42501\])\);'
+            r' stuck_z \(permission denied to grant role "stuck_z" \[42501\]\)$',
+        )
+        self.assert_absent(group)
+        self.assertEqual(
+            self.query(
+                "SELECT r.rolname, pg_get_userbyid(a.grantor), a.inherit_option"
+                " FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.roleid"
+                " WHERE a.member = 'direct_master'::regrole"
+                " AND r.rolname LIKE 'stuck%' ORDER BY 1"
+            ),
+            [["stuck_z", "postgres", False]],
+        )
+
+    def drop_master_self_grants(self):
+        self.superuser(
+            *(
+                f"REVOKE {role} FROM direct_master GRANTED BY {grantor}"
+                for role, grantor in self.query(
+                    "SELECT pg_get_userbyid(roleid), pg_get_userbyid(grantor)"
+                    " FROM pg_auth_members WHERE member = 'direct_master'::regrole"
+                    " AND grantor <> 'postgres'::regrole"
+                )
+            )
+        )
+
+    def assert_master_keeps_only_its_admin_row(self):
+        self.assertEqual(
+            self.query(
+                "SELECT pg_get_userbyid(grantor), admin_option, inherit_option,"
+                " set_option FROM pg_auth_members"
+                " WHERE roleid = 'app_owner'::regrole"
+                " AND member = 'direct_master'::regrole"
+            ),
+            [["postgres", True, False, False]],
+        )
 
     def test_grants_leave_a_locked_role_locked(self):
         for group, master in (
