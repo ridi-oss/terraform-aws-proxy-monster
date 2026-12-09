@@ -68,8 +68,18 @@ admits callers outside the VPC CIDR.
   `bigquery_aws_roles` output is the `attribute.aws_role` the provider must
   admit. A role name can be recreated after the role is deleted, so after the
   first apply also pin the role's unique ID (`bigquery_aws_role_ids`) in the
-  provider's attribute condition:
-  `attribute.aws_role == '<arn>' && assertion.userid.startsWith('<id>:')`. The service account's grants bound what the datasource reads. It needs
+  provider's attribute condition, ORing one clause per datasource on the same
+  provider: `(attribute.aws_role == '<arn>' &&
+  assertion.userid.startsWith('<id>:'))`. The role name stays within 55
+  characters, because Google maps the assumed-role ARN with its 32-character
+  ECS task ID session to `google.subject`, which holds at most 127. Changing
+  `name` replaces the role and its ID, so update the condition with it.
+  The task role trusts every ECS task in the account and region: restrict
+  `iam:PassRole` on it, or a task of someone else's reads BigQuery as the
+  service account without the proxy. The proxy needs outbound HTTPS to
+  `sts`, `iamcredentials`, `bigquery`, and `bigquerystorage` on
+  `googleapis.com`, so a subnet with only AWS VPC endpoints cannot serve it.
+  The service account's grants bound what the datasource reads. It needs
   proxy server 0.1.46 or later, which signs the exchange with the ECS task
   role. Images before 0.1.44 have no bigquery engine and refuse it at startup;
   0.1.44 and 0.1.45 look for the credentials on EC2 instance metadata and fail

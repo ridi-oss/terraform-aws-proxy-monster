@@ -182,13 +182,20 @@ variable "datasources" {
     A bigquery datasource has no target and no secret either: the proxy runs jobs in bigquery.project
     at bigquery.location, resolves unqualified tables in bigquery.dataset, and calls Google as
     bigquery.service_account through workload identity federation, which it signs with its own task
-    role. The task role is named <name>-proxy-<key>-task (at most 64 characters).
-    bigquery.workload_identity_provider
+    role. The task role is named <name>-proxy-<key>-task, at most 55 characters: Google maps the
+    assumed-role ARN, with the 32-character ECS task ID as its session name, to google.subject,
+    which holds at most 127 characters. bigquery.workload_identity_provider
     ("projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") must
     admit that role and the service account must let it impersonate. A role name can be recreated
     after the role is deleted, so admit the role by its unique ID as well as its ARN: after the
-    first apply, set the provider's attribute condition to
-    attribute.aws_role == '<bigquery_aws_roles value>' && assertion.userid.startsWith('<bigquery_aws_role_ids value>:').
+    first apply, add to the provider's attribute condition, ORed with the clauses of any other
+    datasource on the same provider,
+    (attribute.aws_role == '<bigquery_aws_roles value>' && assertion.userid.startsWith('<bigquery_aws_role_ids value>:')).
+    The ECS task role trusts every ECS task in the account and region, so whoever may pass that
+    role (iam:PassRole) to a task of their own reads BigQuery as the service account, without the
+    proxy: keep iam:PassRole on it to the role that applies this module. The proxy needs outbound
+    HTTPS to sts, iamcredentials, bigquery, and bigquerystorage on googleapis.com, so a subnet with
+    only AWS VPC endpoints and no NAT gateway cannot serve it.
     The service account's own grants decide what the datasource can read. bigquery.project must be
     a plain project ID: domain-scoped projects ("example.com:analytics") are not supported. The
     proxy image must be server 0.1.46 or later. Images before 0.1.44 have no bigquery engine and
@@ -251,13 +258,13 @@ variable "datasources" {
   }
 
   validation {
-    condition     = alltrue([for key in keys(var.datasources) : length("proxy-${key}-task-exec") <= 64])
-    error_message = "A datasource's task execution role name, proxy-<key>-task-exec, must be at most 64 characters."
+    condition     = alltrue([for key, ds in var.datasources : length("proxy-${key}-task-exec") <= 64 && (ds.engine == "bigquery" || length("proxy-${key}-tasks-") <= 38) if ds.enabled])
+    error_message = "A serving datasource's key must fit its IAM role names: proxy-<key>-task-exec at most 64 characters and, for mysql, postgres, and athena, the task role name prefix proxy-<key>-tasks- at most 38 (a key of at most 25 characters)."
   }
 
   validation {
-    condition     = alltrue([for key, ds in var.datasources : length("${var.name}-proxy-${key}-task") <= 64 if ds.engine == "bigquery"])
-    error_message = "A bigquery datasource's task role name, <name>-proxy-<key>-task, must be at most 64 characters."
+    condition     = alltrue([for key, ds in var.datasources : length("${var.name}-proxy-${key}-task") <= 55 if ds.engine == "bigquery"])
+    error_message = "A bigquery datasource's task role name, <name>-proxy-<key>-task, must be at most 55 characters, so its assumed-role ARN fits Google's 127-character google.subject."
   }
 
   # The prefixes become IAM resource ARNs with "*" appended: "bucket" alone would also match
@@ -377,7 +384,7 @@ variable "images" {
 
 variable "name" {
   type        = string
-  description = "Resource name prefix (ECS cluster, load balancers, secrets)."
+  description = "Resource name prefix (ECS cluster, load balancers, secrets). It is also part of each bigquery datasource's task role name, so changing it replaces that role and its unique ID: update the workload identity provider's attribute condition with the new values, or the proxy fails at the first query."
   default     = "proxy-monster"
 }
 

@@ -1345,7 +1345,7 @@ run "bigquery_datasource_federates_without_a_target_secret" {
     error_message = "A bigquery proxy must not receive a target host."
   }
   assert {
-    condition     = strcontains(module.ecs.services["proxy-bq"].container_definitions["tls-init"].container_definition.command[0], "base64 -d > /tls/google-credentials.json")
+    condition     = strcontains(module.ecs.services["proxy-bq"].container_definitions["tls-init"].container_definition.command[0], "printf %s ${base64encode(local.google_credential_configs["bq"])} | base64 -d > /tls/google-credentials.json")
     error_message = "tls-init must write the credential configuration where GOOGLE_APPLICATION_CREDENTIALS points."
   }
   assert {
@@ -1388,6 +1388,10 @@ run "sql_datasource_has_no_bigquery_role" {
   assert {
     condition     = length(output.bigquery_aws_roles) == 0 && length(output.bigquery_aws_role_ids) == 0
     error_message = "Only a bigquery datasource is a workload identity principal."
+  }
+  assert {
+    condition     = !strcontains(module.ecs.services["proxy-app"].container_definitions["tls-init"].container_definition.command[0], "google-credentials")
+    error_message = "Only a bigquery datasource's tls-init writes a credential configuration."
   }
 }
 
@@ -1534,6 +1538,43 @@ run "task_exec_role_name_over_64_characters_is_rejected" {
   variables {
     datasources = {
       analytics-warehouse-reporting-replica-primary-db1 = { engine = "mysql", wire_port = 40001, target = { host = "db.example.com", port = 3306, db = "app" } }
+    }
+  }
+  expect_failures = [var.datasources]
+}
+
+run "sql_task_role_prefix_over_38_characters_is_rejected" {
+  command = plan
+  variables {
+    datasources = {
+      analytics-warehouse-replica-01 = { engine = "mysql", wire_port = 40001, target = { host = "db.example.com", port = 3306, db = "app" } }
+    }
+  }
+  expect_failures = [var.datasources]
+}
+
+run "disabled_datasource_skips_role_name_lengths" {
+  command = plan
+  variables {
+    datasources = {
+      analytics-warehouse-reporting-replica-primary-db1 = { engine = "mysql", wire_port = 40001, enabled = false, target = { host = "db.example.com", port = 3306, db = "app" } }
+    }
+  }
+  assert {
+    condition     = !contains(keys(module.ecs.services), "proxy-analytics-warehouse-reporting-replica-primary-db1")
+    error_message = "A disabled datasource creates no role, so its key length must not fail the plan."
+  }
+}
+
+run "bigquery_task_role_name_over_55_characters_is_rejected" {
+  command = plan
+  variables {
+    datasources = {
+      analytics-warehouse-bigquery-prod = {
+        engine    = "bigquery"
+        wire_port = 6444
+        bigquery  = { project = "example-analytics", location = "US", dataset = "warehouse", workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example", service_account = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com" }
+      }
     }
   }
   expect_failures = [var.datasources]
