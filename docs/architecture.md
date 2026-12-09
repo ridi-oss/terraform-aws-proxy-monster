@@ -66,10 +66,14 @@ admits callers outside the VPC CIDR.
   writes the credential configuration (no secret in it) beside the wire TLS
   files and names the task role `<name>-proxy-<key>-task`; the
   `bigquery_aws_roles` output is the `attribute.aws_role` the provider must
-  admit. The service account's grants bound what the datasource reads. It needs
+  admit. A role name can be recreated after the role is deleted, so after the
+  first apply also pin the role's unique ID (`bigquery_aws_role_ids`) in the
+  provider's attribute condition:
+  `attribute.aws_role == '<arn>' && assertion.userid.startsWith('<id>:')`. The service account's grants bound what the datasource reads. It needs
   proxy server 0.1.46 or later, which signs the exchange with the ECS task
-  role; earlier images look for the credentials on EC2 instance metadata and
-  fail at the first query, not at startup. Domain-scoped projects
+  role. Images before 0.1.44 have no bigquery engine and refuse it at startup;
+  0.1.44 and 0.1.45 look for the credentials on EC2 instance metadata and fail
+  at the first query, not at startup. Domain-scoped projects
   (`example.com:analytics`) are not supported.
   An athena or bigquery proxy keeps its enforcement contexts in memory, so a
   task replacement drops them: a job started before an image or configuration

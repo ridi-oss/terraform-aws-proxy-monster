@@ -182,15 +182,19 @@ variable "datasources" {
     A bigquery datasource has no target and no secret either: the proxy runs jobs in bigquery.project
     at bigquery.location, resolves unqualified tables in bigquery.dataset, and calls Google as
     bigquery.service_account through workload identity federation, which it signs with its own task
-    role. The task role is named <name>-proxy-<key>-task (at most 64 characters), and its assumed-role
-    ARN (the bigquery_aws_roles output) is what bigquery.workload_identity_provider
+    role. The task role is named <name>-proxy-<key>-task (at most 64 characters).
+    bigquery.workload_identity_provider
     ("projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") must
-    admit and the service account must let impersonate. The service account's own grants decide what
-    the datasource can read. bigquery.project must be a plain project ID: domain-scoped projects
-    ("example.com:analytics") are not supported. The proxy image must be server 0.1.46 or later:
-    earlier images look up the federated AWS credentials on EC2 instance metadata, which a Fargate
-    task cannot reach, and they fail at the first query, not at startup, since the proxy reads its
-    principal from the credential file without fetching a token.
+    admit that role and the service account must let it impersonate. A role name can be recreated
+    after the role is deleted, so admit the role by its unique ID as well as its ARN: after the
+    first apply, set the provider's attribute condition to
+    attribute.aws_role == '<bigquery_aws_roles value>' && assertion.userid.startsWith('<bigquery_aws_role_ids value>:').
+    The service account's own grants decide what the datasource can read. bigquery.project must be
+    a plain project ID: domain-scoped projects ("example.com:analytics") are not supported. The
+    proxy image must be server 0.1.46 or later. Images before 0.1.44 have no bigquery engine and
+    refuse it at startup. 0.1.44 and 0.1.45 look up the federated AWS credentials on EC2 instance
+    metadata, which a Fargate task cannot reach, and fail at the first query, not at startup,
+    since the proxy reads its principal from the credential file without fetching a token.
     An athena or bigquery proxy keeps its enforcement contexts in memory, so replacing its task (an
     image or configuration change) drops them: jobs started before the replacement can no longer be
     read through the proxy, and their callers rerun the query.
@@ -244,6 +248,11 @@ variable "datasources" {
       if ds.bigquery != null
     ])
     error_message = "bigquery.workload_identity_provider must be projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>, and bigquery.service_account a user-managed service account email."
+  }
+
+  validation {
+    condition     = alltrue([for key in keys(var.datasources) : length("proxy-${key}-task-exec") <= 64])
+    error_message = "A datasource's task execution role name, proxy-<key>-task-exec, must be at most 64 characters."
   }
 
   validation {
