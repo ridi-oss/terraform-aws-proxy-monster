@@ -154,6 +154,13 @@ variable "datasources" {
       denied_glue_resources = optional(list(string), [])
       lake_formation        = optional(bool, false)
     }))
+    bigquery = optional(object({
+      project                    = string
+      location                   = string
+      dataset                    = string
+      workload_identity_provider = string
+      service_account            = string
+    }))
     enabled = optional(bool, true)
   }))
   description = <<-EOT
@@ -172,6 +179,14 @@ variable "datasources" {
     lakeformation:GetDataAccess, needed once a table location is registered with Lake Formation;
     Lake Formation then decides what the vended credentials read, including locations outside
     data_prefixes.
+    A bigquery datasource has no target and no secret either: the proxy runs jobs in bigquery.project
+    at bigquery.location, resolves unqualified tables in bigquery.dataset, and calls Google as
+    bigquery.service_account through workload identity federation, which it signs with its own task
+    role. The task role is named proxy-<key>-task, and its assumed-role ARN (the bigquery_aws_roles
+    output) is what bigquery.workload_identity_provider
+    ("projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") must
+    admit and the service account must let impersonate. The service account's own grants decide what
+    the datasource can read.
     description is one line, at most 500 characters, shown to MCP agents.
     target.tls is the proxy's TLS toward the target DB (PM_TARGET_TLS): disable, require, verify-ca
     or verify-full. verify-full checks the certificate against target.host, so that must be the
@@ -189,16 +204,39 @@ variable "datasources" {
   }
 
   validation {
-    condition     = alltrue([for ds in var.datasources : contains(["mysql", "postgres", "athena"], ds.engine)])
-    error_message = "datasources[*].engine must be \"mysql\", \"postgres\" or \"athena\"."
+    condition     = alltrue([for ds in var.datasources : contains(["mysql", "postgres", "athena", "bigquery"], ds.engine)])
+    error_message = "datasources[*].engine must be \"mysql\", \"postgres\", \"athena\" or \"bigquery\"."
   }
 
   validation {
     condition = alltrue([
       for ds in var.datasources :
-      ds.engine == "athena" ? (ds.athena != null && ds.target == null && ds.credential_group == null) : (ds.athena == null && ds.target != null)
+      ds.engine == "athena" ? (ds.athena != null && ds.bigquery == null && ds.target == null && ds.credential_group == null) :
+      ds.engine == "bigquery" ? (ds.bigquery != null && ds.athena == null && ds.target == null && ds.credential_group == null) :
+      (ds.athena == null && ds.bigquery == null && ds.target != null)
     ])
-    error_message = "An athena datasource sets athena and neither target nor credential_group; a mysql/postgres datasource sets target and not athena."
+    error_message = "An athena or bigquery datasource sets its own engine block and neither target nor credential_group; a mysql/postgres datasource sets target and neither athena nor bigquery."
+  }
+
+  validation {
+    condition = alltrue([
+      for ds in var.datasources :
+      can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", ds.bigquery.project)) &&
+      can(regex("^[A-Za-z][A-Za-z0-9-]*$", ds.bigquery.location)) &&
+      can(regex("^[A-Za-z0-9_]+$", ds.bigquery.dataset)) && length(ds.bigquery.dataset) <= 1024
+      if ds.bigquery != null
+    ])
+    error_message = "bigquery.project must be a project ID, bigquery.location a location such as US or asia-northeast3, and bigquery.dataset a dataset ID."
+  }
+
+  validation {
+    condition = alltrue([
+      for ds in var.datasources :
+      can(regex("^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/providers/[a-z0-9-]{4,32}$", ds.bigquery.workload_identity_provider)) &&
+      can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\.iam\\.gserviceaccount\\.com$", ds.bigquery.service_account))
+      if ds.bigquery != null
+    ])
+    error_message = "bigquery.workload_identity_provider must be projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>, and bigquery.service_account a user-managed service account email."
   }
 
   # The prefixes become IAM resource ARNs with "*" appended: "bucket" alone would also match

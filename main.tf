@@ -6,7 +6,23 @@ locals {
   aws_account_id = data.aws_caller_identity.current.account_id
   aws_region     = data.aws_region.current.region
 
-  sql_datasources = { for key, ds in var.datasources : key => ds if ds.engine != "athena" }
+  sql_datasources = { for key, ds in var.datasources : key => ds if !contains(["athena", "bigquery"], ds.engine) }
+
+  google_credential_configs = {
+    for key, ds in var.datasources : key => jsonencode({
+      type                              = "external_account"
+      audience                          = "//iam.googleapis.com/${ds.bigquery.workload_identity_provider}"
+      subject_token_type                = "urn:ietf:params:aws:token-type:aws4_request"
+      token_url                         = "https://sts.googleapis.com/v1/token"
+      service_account_impersonation_url = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${ds.bigquery.service_account}:generateAccessToken"
+      credential_source = {
+        environment_id                 = "aws1"
+        region_url                     = "http://169.254.169.254/latest/meta-data/placement/availability-zone"
+        url                            = "http://169.254.169.254/latest/meta-data/iam/security-credentials"
+        regional_cred_verification_url = "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15"
+      }
+    }) if ds.engine == "bigquery"
+  }
 
   serving_datasources = { for key, ds in var.datasources : key => ds if ds.enabled }
 
