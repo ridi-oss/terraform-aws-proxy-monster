@@ -182,12 +182,18 @@ variable "datasources" {
     A bigquery datasource has no target and no secret either: the proxy runs jobs in bigquery.project
     at bigquery.location, resolves unqualified tables in bigquery.dataset, and calls Google as
     bigquery.service_account through workload identity federation, which it signs with its own task
-    role. The task role is named proxy-<key>-task, and its assumed-role ARN (the bigquery_aws_roles
-    output) is what bigquery.workload_identity_provider
+    role. The task role is named <name>-proxy-<key>-task (at most 64 characters), and its assumed-role
+    ARN (the bigquery_aws_roles output) is what bigquery.workload_identity_provider
     ("projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") must
     admit and the service account must let impersonate. The service account's own grants decide what
-    the datasource can read. The proxy image must be server 0.1.46 or later: earlier images look up
-    the federated AWS credentials on EC2 instance metadata, which a Fargate task cannot reach.
+    the datasource can read. bigquery.project must be a plain project ID: domain-scoped projects
+    ("example.com:analytics") are not supported. The proxy image must be server 0.1.46 or later:
+    earlier images look up the federated AWS credentials on EC2 instance metadata, which a Fargate
+    task cannot reach, and they fail at the first query, not at startup, since the proxy reads its
+    principal from the credential file without fetching a token.
+    An athena or bigquery proxy keeps its enforcement contexts in memory, so replacing its task (an
+    image or configuration change) drops them: jobs started before the replacement can no longer be
+    read through the proxy, and their callers rerun the query.
     description is one line, at most 500 characters, shown to MCP agents.
     target.tls is the proxy's TLS toward the target DB (PM_TARGET_TLS): disable, require, verify-ca
     or verify-full. verify-full checks the certificate against target.host, so that must be the
@@ -227,7 +233,7 @@ variable "datasources" {
       can(regex("^[A-Za-z0-9_]+$", ds.bigquery.dataset)) && length(ds.bigquery.dataset) <= 1024
       if ds.bigquery != null
     ])
-    error_message = "bigquery.project must be a project ID, bigquery.location a location such as US or asia-northeast3, and bigquery.dataset a dataset ID."
+    error_message = "bigquery.project must be a project ID (domain-scoped projects are not supported), bigquery.location a location such as US or asia-northeast3, and bigquery.dataset a dataset ID."
   }
 
   validation {
@@ -238,6 +244,11 @@ variable "datasources" {
       if ds.bigquery != null
     ])
     error_message = "bigquery.workload_identity_provider must be projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>, and bigquery.service_account a user-managed service account email."
+  }
+
+  validation {
+    condition     = alltrue([for key, ds in var.datasources : length("${var.name}-proxy-${key}-task") <= 64 if ds.engine == "bigquery"])
+    error_message = "A bigquery datasource's task role name, <name>-proxy-<key>-task, must be at most 64 characters."
   }
 
   # The prefixes become IAM resource ARNs with "*" appended: "bucket" alone would also match

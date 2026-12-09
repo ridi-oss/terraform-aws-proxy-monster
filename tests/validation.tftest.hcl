@@ -1365,11 +1365,11 @@ run "bigquery_datasource_federates_without_a_target_secret" {
     error_message = "The credential configuration must match the AWS external_account file gcloud writes."
   }
   assert {
-    condition     = module.ecs.services["proxy-bq"].tasks_iam_role_name == "proxy-bq-task"
+    condition     = module.ecs.services["proxy-bq"].tasks_iam_role_name == "proxy-monster-proxy-bq-task"
     error_message = "A bigquery task role needs a fixed name, since the workload identity provider admits it by ARN."
   }
   assert {
-    condition     = output.bigquery_aws_roles == { bq = "arn:aws:sts::111111111111:assumed-role/proxy-bq-task" }
+    condition     = output.bigquery_aws_roles == { bq = "arn:aws:sts::111111111111:assumed-role/proxy-monster-proxy-bq-task" }
     error_message = "bigquery_aws_roles must name the assumed-role ARN of the task role."
   }
 }
@@ -1489,4 +1489,38 @@ run "disabled_bigquery_datasource_is_no_principal" {
     condition     = length(output.bigquery_aws_roles) == 0 && !contains(keys(module.ecs.services), "proxy-bq")
     error_message = "A disabled bigquery datasource has no task role, so the output must not name one."
   }
+}
+
+run "bigquery_domain_scoped_project_is_rejected" {
+  command = plan
+  variables {
+    datasources = {
+      bq = {
+        engine    = "bigquery"
+        wire_port = 6444
+        bigquery = {
+          project                    = "example.com:analytics"
+          location                   = "US"
+          dataset                    = "warehouse"
+          workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example"
+          service_account            = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com"
+        }
+      }
+    }
+  }
+  expect_failures = [var.datasources]
+}
+
+run "bigquery_task_role_name_over_64_characters_is_rejected" {
+  command = plan
+  variables {
+    datasources = {
+      warehouse-analytics-bigquery-datasource-long = {
+        engine    = "bigquery"
+        wire_port = 6444
+        bigquery  = { project = "example-analytics", location = "US", dataset = "warehouse", workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example", service_account = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com" }
+      }
+    }
+  }
+  expect_failures = [var.datasources]
 }

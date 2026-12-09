@@ -64,11 +64,16 @@ admits callers outside the VPC CIDR.
   jobs in one project and location and calls Google as one service account
   through workload identity federation, signed with its task role. The module
   writes the credential configuration (no secret in it) beside the wire TLS
-  files and names the task role `proxy-<key>-task`; the
+  files and names the task role `<name>-proxy-<key>-task`; the
   `bigquery_aws_roles` output is the `attribute.aws_role` the provider must
   admit. The service account's grants bound what the datasource reads. It needs
   proxy server 0.1.46 or later, which signs the exchange with the ECS task
-  role; earlier images look for the credentials on EC2 instance metadata.
+  role; earlier images look for the credentials on EC2 instance metadata and
+  fail at the first query, not at startup. Domain-scoped projects
+  (`example.com:analytics`) are not supported.
+  An athena or bigquery proxy keeps its enforcement contexts in memory, so a
+  task replacement drops them: a job started before an image or configuration
+  change can no longer be read through the proxy, and its caller reruns it.
 - Naming: `instance.name` is the MCP install name (`pmon-<name>`); unset, it is
   the first label of `console_hostname`.
 - Apply role: `target_credentials_key_admin_role_arns` and
