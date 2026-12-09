@@ -112,6 +112,16 @@ output "wire_tls_issuance" {
   }
 }
 
+output "bigquery_aws_roles" {
+  description = "The attribute.aws_role each serving bigquery datasource's proxy presents to its workload identity provider: the assumed-role ARN of its task role. A disabled datasource is left out, since its role does not exist yet: bind it once it serves, with bigquery_aws_role_ids."
+  value       = { for key, ds in local.serving_datasources : key => "arn:${data.aws_partition.current.partition}:sts::${local.aws_account_id}:assumed-role/${local.bigquery_task_role_names[key]}" if ds.engine == "bigquery" }
+}
+
+output "bigquery_aws_role_ids" {
+  description = "The unique ID (AROA...) of each serving bigquery datasource's task role. A role recreated under the same name gets a new ID, so the provider's attribute condition should also require assertion.userid.startsWith('<id>:')."
+  value       = { for key, ds in local.serving_datasources : key => module.ecs.services["proxy-${key}"].tasks_iam_role_unique_id if ds.engine == "bigquery" }
+}
+
 output "wire_endpoints" {
   description = "SQL-wire endpoint per datasource (point pmon --proxy here)."
   value       = { for key, ds in local.serving_datasources : key => "${module.internal_nlb.dns_name}:${ds.wire_port}" }

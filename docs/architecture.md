@@ -60,6 +60,34 @@ admits callers outside the VPC CIDR.
   `lakeformation:GetDataAccess` that Lake Formation-registered locations need,
   and Lake Formation then decides what those locations expose, even outside
   `data_prefixes`.
+  A `bigquery` datasource has no target DB or secret either: its proxy runs
+  jobs in one project and location and calls Google as one service account
+  through workload identity federation, signed with its task role. The module
+  writes the credential configuration (no secret in it) beside the wire TLS
+  files and names the task role `<name>-proxy-<key>-task`; the
+  `bigquery_aws_roles` output is the `attribute.aws_role` the provider must
+  admit. A role name can be recreated after the role is deleted, so after the
+  first apply also pin the role's unique ID (`bigquery_aws_role_ids`) in the
+  provider's attribute condition, ORing one clause per datasource on the same
+  provider: `(attribute.aws_role == '<arn>' &&
+  assertion.userid.startsWith('<id>:'))`. The role name stays within 55
+  characters, because Google maps the assumed-role ARN with its 32-character
+  ECS task ID session to `google.subject`, which holds at most 127. Changing
+  `name` replaces the role and its ID, so update the condition with it.
+  The task role trusts every ECS task in the account and region: restrict
+  `iam:PassRole` on it, or a task of someone else's reads BigQuery as the
+  service account without the proxy. The proxy needs outbound HTTPS to
+  `sts`, `iamcredentials`, `bigquery`, and `bigquerystorage` on
+  `googleapis.com`, so a subnet with only AWS VPC endpoints cannot serve it.
+  The service account's grants bound what the datasource reads. It needs
+  proxy server 0.1.46 or later, which signs the exchange with the ECS task
+  role. Images before 0.1.44 have no bigquery engine and refuse it at startup;
+  0.1.44 and 0.1.45 look for the credentials on EC2 instance metadata and fail
+  at the first query, not at startup. Domain-scoped projects
+  (`example.com:analytics`) are not supported.
+  An athena or bigquery proxy keeps its enforcement contexts in memory, so a
+  task replacement drops them: a job started before an image or configuration
+  change can no longer be read through the proxy, and its caller reruns it.
 - Naming: `instance.name` is the MCP install name (`pmon-<name>`); unset, it is
   the first label of `console_hostname`.
 - Apply role: `target_credentials_key_admin_role_arns` and

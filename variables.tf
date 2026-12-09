@@ -154,6 +154,13 @@ variable "datasources" {
       denied_glue_resources = optional(list(string), [])
       lake_formation        = optional(bool, false)
     }))
+    bigquery = optional(object({
+      project                    = string
+      location                   = string
+      dataset                    = string
+      workload_identity_provider = string
+      service_account            = string
+    }))
     enabled = optional(bool, true)
   }))
   description = <<-EOT
@@ -172,6 +179,32 @@ variable "datasources" {
     lakeformation:GetDataAccess, needed once a table location is registered with Lake Formation;
     Lake Formation then decides what the vended credentials read, including locations outside
     data_prefixes.
+    A bigquery datasource has no target and no secret either: the proxy runs jobs in bigquery.project
+    at bigquery.location, resolves unqualified tables in bigquery.dataset, and calls Google as
+    bigquery.service_account through workload identity federation, which it signs with its own task
+    role. The task role is named <name>-proxy-<key>-task, at most 55 characters: Google maps the
+    assumed-role ARN, with the 32-character ECS task ID as its session name, to google.subject,
+    which holds at most 127 characters. bigquery.workload_identity_provider
+    ("projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") must
+    admit that role and the service account must let it impersonate. A role name can be recreated
+    after the role is deleted, so admit the role by its unique ID as well as its ARN: after the
+    first apply, add to the provider's attribute condition, ORed with the clauses of any other
+    datasource on the same provider,
+    (attribute.aws_role == '<bigquery_aws_roles value>' && assertion.userid.startsWith('<bigquery_aws_role_ids value>:')).
+    The ECS task role trusts every ECS task in the account and region, so whoever may pass that
+    role (iam:PassRole) to a task of their own reads BigQuery as the service account, without the
+    proxy: keep iam:PassRole on it to the role that applies this module. The proxy needs outbound
+    HTTPS to sts, iamcredentials, bigquery, and bigquerystorage on googleapis.com, so a subnet with
+    only AWS VPC endpoints and no NAT gateway cannot serve it.
+    The service account's own grants decide what the datasource can read. bigquery.project must be
+    a plain project ID: domain-scoped projects ("example.com:analytics") are not supported. The
+    proxy image must be server 0.1.46 or later. Images before 0.1.44 have no bigquery engine and
+    refuse it at startup. 0.1.44 and 0.1.45 look up the federated AWS credentials on EC2 instance
+    metadata, which a Fargate task cannot reach, and fail at the first query, not at startup,
+    since the proxy reads its principal from the credential file without fetching a token.
+    An athena or bigquery proxy keeps its enforcement contexts in memory, so replacing its task (an
+    image or configuration change) drops them: jobs started before the replacement can no longer be
+    read through the proxy, and their callers rerun the query.
     description is one line, at most 500 characters, shown to MCP agents.
     target.tls is the proxy's TLS toward the target DB (PM_TARGET_TLS): disable, require, verify-ca
     or verify-full. verify-full checks the certificate against target.host, so that must be the
@@ -189,16 +222,49 @@ variable "datasources" {
   }
 
   validation {
-    condition     = alltrue([for ds in var.datasources : contains(["mysql", "postgres", "athena"], ds.engine)])
-    error_message = "datasources[*].engine must be \"mysql\", \"postgres\" or \"athena\"."
+    condition     = alltrue([for ds in var.datasources : contains(["mysql", "postgres", "athena", "bigquery"], ds.engine)])
+    error_message = "datasources[*].engine must be \"mysql\", \"postgres\", \"athena\" or \"bigquery\"."
   }
 
   validation {
     condition = alltrue([
       for ds in var.datasources :
-      ds.engine == "athena" ? (ds.athena != null && ds.target == null && ds.credential_group == null) : (ds.athena == null && ds.target != null)
+      ds.engine == "athena" ? (ds.athena != null && ds.bigquery == null && ds.target == null && ds.credential_group == null) :
+      ds.engine == "bigquery" ? (ds.bigquery != null && ds.athena == null && ds.target == null && ds.credential_group == null) :
+      (ds.athena == null && ds.bigquery == null && ds.target != null)
     ])
-    error_message = "An athena datasource sets athena and neither target nor credential_group; a mysql/postgres datasource sets target and not athena."
+    error_message = "An athena or bigquery datasource sets its own engine block and neither target nor credential_group; a mysql/postgres datasource sets target and neither athena nor bigquery."
+  }
+
+  validation {
+    condition = alltrue([
+      for ds in var.datasources :
+      can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", ds.bigquery.project)) &&
+      can(regex("^(?i:us|eu)$|^[a-z]+(?:-[a-z0-9]+)+$", ds.bigquery.location)) &&
+      can(regex("^[A-Za-z0-9_]+$", ds.bigquery.dataset)) && length(ds.bigquery.dataset) <= 1024
+      if ds.bigquery != null
+    ])
+    error_message = "bigquery.project must be a project ID (domain-scoped projects are not supported), bigquery.location a location such as US or asia-northeast3, and bigquery.dataset a dataset ID."
+  }
+
+  validation {
+    condition = alltrue([
+      for ds in var.datasources :
+      can(regex("^projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/providers/[a-z0-9-]{4,32}$", ds.bigquery.workload_identity_provider)) &&
+      can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\.iam\\.gserviceaccount\\.com$", ds.bigquery.service_account))
+      if ds.bigquery != null
+    ])
+    error_message = "bigquery.workload_identity_provider must be projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>, and bigquery.service_account a user-managed service account email."
+  }
+
+  validation {
+    condition     = alltrue([for key, ds in var.datasources : length("proxy-${key}-tasks-") <= 38 if ds.enabled && ds.engine != "bigquery"])
+    error_message = "A serving mysql, postgres, or athena datasource's task role name prefix, proxy-<key>-tasks-, must be at most 38 characters (a key of at most 25 characters)."
+  }
+
+  validation {
+    condition     = alltrue([for key, ds in var.datasources : length("${var.name}-proxy-${key}-task") <= 55 if ds.enabled && ds.engine == "bigquery"])
+    error_message = "A bigquery datasource's task role name, <name>-proxy-<key>-task, must be at most 55 characters, so its assumed-role ARN fits Google's 127-character google.subject."
   }
 
   # The prefixes become IAM resource ARNs with "*" appended: "bucket" alone would also match
@@ -318,7 +384,7 @@ variable "images" {
 
 variable "name" {
   type        = string
-  description = "Resource name prefix (ECS cluster, load balancers, secrets)."
+  description = "Resource name prefix (ECS cluster, load balancers, secrets). It is also part of each bigquery datasource's task role name, so changing it replaces that role and its unique ID: update the workload identity provider's attribute condition with the new values, or the proxy fails at the first query."
   default     = "proxy-monster"
 }
 

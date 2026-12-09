@@ -519,7 +519,7 @@ module "ecs" {
             image      = "public.ecr.aws/docker/library/busybox:1.37"
             user       = "0"
             entrypoint = ["/bin/sh", "-c"]
-            command = [join(" ", [
+            command = [join(" ", concat([
               "set -eu;",
               # The shell is created empty and filled by hand, so an unfilled secret is the expected
               # first state. Refuse it here: writing empty files instead makes the proxy fail to parse
@@ -534,7 +534,11 @@ module "ecs" {
               # variable exists so the coupling is declared rather than buried in a literal.
               "chmod 0644 /tls/tls.crt; chmod 0640 /tls/tls.key;",
               "chown 0:${var.proxy_runtime_gid} /tls/tls.key",
-            ])]
+              ], ds.engine != "bigquery" ? [] : [
+              ";",
+              "printf %s ${base64encode(local.google_credential_configs[key])} | base64 -d > ${local.google_credentials_path};",
+              "chmod 0644 ${local.google_credentials_path}",
+            ]))]
 
             secrets = [
               { name = "WIRE_TLS_CERT", valueFrom = "${aws_secretsmanager_secret.wire_tls.arn}:cert::" },
@@ -583,12 +587,18 @@ module "ecs" {
                 { name = "PM_TARGET_DB", value = ds.athena.database },
                 { name = "PM_ATHENA_WORKGROUP", value = ds.athena.workgroup },
                 { name = "PM_ATHENA_DEFAULT_CATALOG", value = ds.athena.catalog },
+                ] : ds.engine == "bigquery" ? [
+                { name = "AWS_REGION", value = local.aws_region },
+                { name = "PM_TARGET_DB", value = ds.bigquery.dataset },
+                { name = "PM_BIGQUERY_PROJECT", value = ds.bigquery.project },
+                { name = "PM_BIGQUERY_LOCATION", value = ds.bigquery.location },
+                { name = "GOOGLE_APPLICATION_CREDENTIALS", value = local.google_credentials_path },
                 ] : [
                 { name = "PM_TARGET_HOST", value = ds.target.host },
                 { name = "PM_TARGET_PORT", value = tostring(ds.target.port) },
                 { name = "PM_TARGET_DB", value = ds.target.db },
               ],
-              ds.engine == "athena" || try(ds.target.tls, "disable") == "disable" ? [] : [{ name = "PM_TARGET_TLS", value = ds.target.tls }],
+              ds.target == null ? [] : ds.target.tls == "disable" ? [] : [{ name = "PM_TARGET_TLS", value = ds.target.tls }],
               try(ds.target.ca, null) == null ? [] : [{ name = "PM_TARGET_CA", value = ds.target.ca }],
               ds.tags == "" ? [] : [{ name = "PM_DATASOURCE_TAGS", value = ds.tags }],
               ds.description == "" ? [] : [{ name = "PM_DATASOURCE_DESCRIPTION", value = ds.description }],
@@ -596,7 +606,7 @@ module "ecs" {
 
             secrets = concat(
               [{ name = "PM_SECRET_TOKEN", valueFrom = aws_secretsmanager_secret.grpc_token.arn }],
-              ds.engine == "athena" ? [] : [
+              ds.target == null ? [] : [
                 { name = "PM_TARGET_USER", valueFrom = "${aws_secretsmanager_secret.target_credentials[key].arn}:username::" },
                 { name = "PM_TARGET_PASSWORD", valueFrom = "${aws_secretsmanager_secret.target_credentials[key].arn}:password::" },
               ],
@@ -613,7 +623,7 @@ module "ecs" {
             aws_secretsmanager_secret.grpc_token.arn,
             aws_secretsmanager_secret.wire_tls.arn,
           ],
-          ds.engine == "athena" ? [] : [aws_secretsmanager_secret.target_credentials[key].arn],
+          ds.target == null ? [] : [aws_secretsmanager_secret.target_credentials[key].arn],
         )
 
         # The Athena proxy is itself the Athena client: it queries as this task role, scoped to the
@@ -690,6 +700,9 @@ module "ecs" {
         # Deterministic name so policies can carry it as a literal ARN; a reference would cycle.
         task_exec_iam_role_use_name_prefix = false
         task_exec_iam_role_name            = "proxy-${key}-task-exec"
+
+        tasks_iam_role_use_name_prefix = ds.engine != "bigquery"
+        tasks_iam_role_name            = ds.engine == "bigquery" ? local.bigquery_task_role_names[key] : null
 
         security_group_ids = ds.extra_security_group_ids
 
