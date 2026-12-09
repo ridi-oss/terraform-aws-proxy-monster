@@ -536,8 +536,8 @@ module "ecs" {
               "chown 0:${var.proxy_runtime_gid} /tls/tls.key",
               ], ds.engine != "bigquery" ? [] : [
               ";",
-              "printf %s ${base64encode(local.google_credential_configs[key])} | base64 -d > /tls/google-credentials.json;",
-              "chmod 0644 /tls/google-credentials.json",
+              "printf %s ${base64encode(local.google_credential_configs[key])} | base64 -d > ${local.google_credentials_path};",
+              "chmod 0644 ${local.google_credentials_path}",
             ]))]
 
             secrets = [
@@ -592,7 +592,7 @@ module "ecs" {
                 { name = "PM_TARGET_DB", value = ds.bigquery.dataset },
                 { name = "PM_BIGQUERY_PROJECT", value = ds.bigquery.project },
                 { name = "PM_BIGQUERY_LOCATION", value = ds.bigquery.location },
-                { name = "GOOGLE_APPLICATION_CREDENTIALS", value = "/tls/google-credentials.json" },
+                { name = "GOOGLE_APPLICATION_CREDENTIALS", value = local.google_credentials_path },
                 ] : [
                 { name = "PM_TARGET_HOST", value = ds.target.host },
                 { name = "PM_TARGET_PORT", value = tostring(ds.target.port) },
