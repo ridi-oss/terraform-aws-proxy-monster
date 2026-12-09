@@ -8,6 +8,8 @@ locals {
 
   sql_datasources = { for key, ds in var.datasources : key => ds if !contains(["athena", "bigquery"], ds.engine) }
 
+  bigquery_task_role_names = { for key, ds in var.datasources : key => "${var.name}-proxy-${key}-task" if ds.engine == "bigquery" }
+
   google_credential_configs = {
     for key, ds in var.datasources : key => jsonencode({
       type                              = "external_account"

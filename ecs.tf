@@ -702,7 +702,7 @@ module "ecs" {
         task_exec_iam_role_name            = "proxy-${key}-task-exec"
 
         tasks_iam_role_use_name_prefix = ds.engine != "bigquery"
-        tasks_iam_role_name            = ds.engine == "bigquery" ? "${var.name}-proxy-${key}-task" : null
+        tasks_iam_role_name            = ds.engine == "bigquery" ? local.bigquery_task_role_names[key] : null
 
         security_group_ids = ds.extra_security_group_ids
 

@@ -113,8 +113,8 @@ output "wire_tls_issuance" {
 }
 
 output "bigquery_aws_roles" {
-  description = "The attribute.aws_role each bigquery datasource's proxy presents to its workload identity provider: the assumed-role ARN of its task role."
-  value       = { for key, ds in local.serving_datasources : key => "arn:aws:sts::${local.aws_account_id}:assumed-role/${var.name}-proxy-${key}-task" if ds.engine == "bigquery" }
+  description = "The attribute.aws_role each serving bigquery datasource's proxy presents to its workload identity provider: the assumed-role ARN of its task role. A disabled datasource is left out, since its role does not exist yet; its role will be named <name>-proxy-<key>-task."
+  value       = { for key, ds in local.serving_datasources : key => "arn:aws:sts::${local.aws_account_id}:assumed-role/${local.bigquery_task_role_names[key]}" if ds.engine == "bigquery" }
 }
 
 output "wire_endpoints" {
