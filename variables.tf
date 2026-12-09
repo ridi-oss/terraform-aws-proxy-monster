@@ -258,12 +258,12 @@ variable "datasources" {
   }
 
   validation {
-    condition     = alltrue([for key, ds in var.datasources : length("proxy-${key}-task-exec") <= 64 && (ds.engine == "bigquery" || length("proxy-${key}-tasks-") <= 38) if ds.enabled])
-    error_message = "A serving datasource's key must fit its IAM role names: proxy-<key>-task-exec at most 64 characters and, for mysql, postgres, and athena, the task role name prefix proxy-<key>-tasks- at most 38 (a key of at most 25 characters)."
+    condition     = alltrue([for key, ds in var.datasources : length("proxy-${key}-tasks-") <= 38 if ds.enabled && ds.engine != "bigquery"])
+    error_message = "A serving mysql, postgres, or athena datasource's task role name prefix, proxy-<key>-tasks-, must be at most 38 characters (a key of at most 25 characters)."
   }
 
   validation {
-    condition     = alltrue([for key, ds in var.datasources : length("${var.name}-proxy-${key}-task") <= 55 if ds.engine == "bigquery"])
+    condition     = alltrue([for key, ds in var.datasources : length("${var.name}-proxy-${key}-task") <= 55 if ds.enabled && ds.engine == "bigquery"])
     error_message = "A bigquery datasource's task role name, <name>-proxy-<key>-task, must be at most 55 characters, so its assumed-role ARN fits Google's 127-character google.subject."
   }
 

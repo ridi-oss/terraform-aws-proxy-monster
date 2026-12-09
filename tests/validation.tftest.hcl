@@ -1519,30 +1519,6 @@ run "bigquery_domain_scoped_project_is_rejected" {
   expect_failures = [var.datasources]
 }
 
-run "bigquery_task_role_name_over_64_characters_is_rejected" {
-  command = plan
-  variables {
-    datasources = {
-      warehouse-analytics-bigquery-datasource-long = {
-        engine    = "bigquery"
-        wire_port = 6444
-        bigquery  = { project = "example-analytics", location = "US", dataset = "warehouse", workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example", service_account = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com" }
-      }
-    }
-  }
-  expect_failures = [var.datasources]
-}
-
-run "task_exec_role_name_over_64_characters_is_rejected" {
-  command = plan
-  variables {
-    datasources = {
-      analytics-warehouse-reporting-replica-primary-db1 = { engine = "mysql", wire_port = 40001, target = { host = "db.example.com", port = 3306, db = "app" } }
-    }
-  }
-  expect_failures = [var.datasources]
-}
-
 run "sql_task_role_prefix_over_38_characters_is_rejected" {
   command = plan
   variables {
@@ -1578,4 +1554,22 @@ run "bigquery_task_role_name_over_55_characters_is_rejected" {
     }
   }
   expect_failures = [var.datasources]
+}
+
+run "disabled_bigquery_datasource_skips_role_name_length" {
+  command = plan
+  variables {
+    datasources = {
+      analytics-warehouse-bigquery-prod = {
+        engine    = "bigquery"
+        wire_port = 6444
+        enabled   = false
+        bigquery  = { project = "example-analytics", location = "US", dataset = "warehouse", workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example", service_account = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com" }
+      }
+    }
+  }
+  assert {
+    condition     = length(output.bigquery_aws_roles) == 0
+    error_message = "A disabled bigquery datasource creates no role, so its role name length must not fail the plan."
+  }
 }
