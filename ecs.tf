@@ -951,7 +951,8 @@ module "ecs" {
               command = [join(" ", [
                 "set -eu; umask 077;",
                 "openssl pkey -in ${local.edge_cert_dir}/key.enc -passin file:${local.edge_cert_dir}/passphrase -out ${local.edge_cert_dir}/key.pem;",
-                "rm -f ${local.edge_cert_dir}/key.enc ${local.edge_cert_dir}/passphrase",
+                "rm -f ${local.edge_cert_dir}/key.enc ${local.edge_cert_dir}/passphrase;",
+                "chown ${local.edge_caddy_user} ${local.edge_cert_dir}/cert.pem ${local.edge_cert_dir}/key.pem",
               ])]
 
               dependsOn   = [{ containerName = "cert-export", condition = "SUCCESS" }]
@@ -963,8 +964,14 @@ module "ecs" {
             caddy = {
               essential              = true
               image                  = try(local.tailscale_edge.caddy_image, null)
+              user                   = local.edge_caddy_user
               command                = ["caddy", "run", "--config", local.edge_caddyfile_path, "--adapter", "caddyfile"]
               readonlyRootFilesystem = false
+
+              environment = [
+                { name = "XDG_CONFIG_HOME", value = "/tmp/caddy/config" },
+                { name = "XDG_DATA_HOME", value = "/tmp/caddy/data" },
+              ]
 
               dependsOn = [
                 { containerName = "config-init", condition = "SUCCESS" },

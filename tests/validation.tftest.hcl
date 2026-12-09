@@ -802,6 +802,22 @@ run "tailscale_edge_forwards_with_proxy_protocol_to_caddy" {
     condition     = length(module.edge_redeploy) == 1
     error_message = "With edge, a schedule must restart the host so a renewed certificate is exported."
   }
+  assert {
+    condition = alltrue([
+      try(module.ecs.services["proxy-monster-tailscale"].container_definitions["caddy"].container_definition.user, null) == local.edge_caddy_user,
+      !contains(["0", "root"], split(":", local.edge_caddy_user)[0]),
+      endswith(one(module.ecs.services["proxy-monster-tailscale"].container_definitions["cert-decrypt"].container_definition.command), "chown ${local.edge_caddy_user} /certs/cert.pem /certs/key.pem"),
+    ])
+    error_message = "Caddy must run as a non-root user, and cert-decrypt must give that user the certificate and key it writes at 0600."
+  }
+  assert {
+    condition = alltrue([
+      contains(try(module.ecs.services["proxy-monster-tailscale"].container_definitions["caddy"].container_definition.environment, []), { name = "XDG_CONFIG_HOME", value = "/tmp/caddy/config" }),
+      contains(try(module.ecs.services["proxy-monster-tailscale"].container_definitions["caddy"].container_definition.environment, []), { name = "XDG_DATA_HOME", value = "/tmp/caddy/data" }),
+      strcontains(local.edge_caddyfile, "persist_config off"),
+    ])
+    error_message = "The non-root Caddy must keep its state where it can write, and must not autosave its config."
+  }
 }
 
 run "reauth_complete_page_goes_to_web" {
