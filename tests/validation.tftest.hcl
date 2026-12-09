@@ -1446,3 +1446,47 @@ run "bigquery_provider_name_is_validated" {
   }
   expect_failures = [var.datasources]
 }
+
+run "bigquery_location_out_of_proxy_grammar_is_rejected" {
+  command = plan
+  variables {
+    datasources = {
+      bq = {
+        engine    = "bigquery"
+        wire_port = 6444
+        bigquery = {
+          project                    = "example-analytics"
+          location                   = "Asia-Northeast3"
+          dataset                    = "warehouse"
+          workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example"
+          service_account            = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com"
+        }
+      }
+    }
+  }
+  expect_failures = [var.datasources]
+}
+
+run "disabled_bigquery_datasource_is_no_principal" {
+  command = plan
+  variables {
+    datasources = {
+      bq = {
+        engine    = "bigquery"
+        wire_port = 6444
+        enabled   = false
+        bigquery = {
+          project                    = "example-analytics"
+          location                   = "asia-northeast3"
+          dataset                    = "warehouse"
+          workload_identity_provider = "projects/123456789012/locations/global/workloadIdentityPools/proxy-monster/providers/aws-example"
+          service_account            = "proxy-monster-bq@example-analytics.iam.gserviceaccount.com"
+        }
+      }
+    }
+  }
+  assert {
+    condition     = length(output.bigquery_aws_roles) == 0 && !contains(keys(module.ecs.services), "proxy-bq")
+    error_message = "A disabled bigquery datasource has no task role, so the output must not name one."
+  }
+}

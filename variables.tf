@@ -186,7 +186,8 @@ variable "datasources" {
     output) is what bigquery.workload_identity_provider
     ("projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>") must
     admit and the service account must let impersonate. The service account's own grants decide what
-    the datasource can read.
+    the datasource can read. The proxy image must be server 0.1.46 or later: earlier images look up
+    the federated AWS credentials on EC2 instance metadata, which a Fargate task cannot reach.
     description is one line, at most 500 characters, shown to MCP agents.
     target.tls is the proxy's TLS toward the target DB (PM_TARGET_TLS): disable, require, verify-ca
     or verify-full. verify-full checks the certificate against target.host, so that must be the
@@ -222,7 +223,7 @@ variable "datasources" {
     condition = alltrue([
       for ds in var.datasources :
       can(regex("^[a-z][a-z0-9-]{4,28}[a-z0-9]$", ds.bigquery.project)) &&
-      can(regex("^[A-Za-z][A-Za-z0-9-]*$", ds.bigquery.location)) &&
+      can(regex("^(?i:us|eu)$|^[a-z]+(?:-[a-z0-9]+)+$", ds.bigquery.location)) &&
       can(regex("^[A-Za-z0-9_]+$", ds.bigquery.dataset)) && length(ds.bigquery.dataset) <= 1024
       if ds.bigquery != null
     ])
