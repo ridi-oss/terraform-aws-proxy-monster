@@ -70,15 +70,25 @@ payload runs `bootstrap/build.sh` at plan time, which needs `bash`, `curl`,
 To plan without that build, publish the code as a Lambda layer and pass its version ARN:
 
 ```sh
-bootstrap/build.sh --layer layer
-(cd layer && zip -qrX ../layer.zip python)
+rm -rf .build/layer .build/layer.zip
+bootstrap/build.sh --layer .build/layer
+(cd .build/layer && zip -qrX ../layer.zip python)
 aws lambda publish-layer-version --layer-name proxy-monster-bootstrap \
-  --compatible-runtimes python3.14 --compatible-architectures arm64 --zip-file fileb://layer.zip
+  --compatible-runtimes python3.14 --compatible-architectures arm64 --zip-file fileb://.build/layer.zip
 ```
 
 With `bootstrap_layer_arn` set, Terraform packages only the settings, and a settings change still
-updates the function in place. Build the layer from the same release that `?ref=` pins, and change
-both together: the handler refuses settings it does not know.
+updates the function in place.
+
+- Build the layer from the same release that `?ref=` pins, and change both together. The settings
+  carry a digest of the release's code, so a function whose layer comes from another release fails
+  when it loads, before it reaches a database.
+- The ARN must be known at plan time: a literal, or an output of another state. An
+  `aws_lambda_layer_version` in the same configuration fails the plan with `Invalid count argument`.
+- The layer holds the RDS CA bundle of the day it was built, while the plan-time build fetches the
+  current one. Publish a new layer version when AWS adds a CA your targets use.
+- Lambda updates the layer and the package in two calls. Do not invoke the function during an apply
+  that changes both, and rerun an apply that failed between them.
 
 ## Versioning
 

@@ -62,7 +62,8 @@ variable "bootstrap_layer_arn" {
   description = <<-EOT
     Versioned ARN of a Lambda layer holding the bootstrap code, built with bootstrap/build.sh --layer
     from the same module release as ref. The function package then carries only the settings, and the
-    plan runs no build and downloads nothing. Null builds the code at plan time.
+    plan runs no build and downloads nothing. Null builds the code at plan time. It must be known at
+    plan time, so not the ARN of a layer created in the same configuration.
   EOT
   default     = null
 

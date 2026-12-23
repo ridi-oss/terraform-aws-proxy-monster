@@ -173,6 +173,10 @@ run "bootstrap_layer_leaves_only_the_settings_in_the_package" {
     condition     = one(data.archive_file.bootstrap[0].source).filename == "bootstrap-config.json" && one(data.archive_file.bootstrap[0].source).content == jsonencode(local.bootstrap_config)
     error_message = "With a layer the package must hold the settings file alone."
   }
+  assert {
+    condition     = local.bootstrap_config.code_sha256 == sha256(join("", [filesha256("bootstrap/handler.py"), filesha256("bootstrap/requirements.txt")]))
+    error_message = "The settings must carry the digest of this release's code."
+  }
 }
 
 run "bootstrap_layer_without_a_version_is_rejected" {

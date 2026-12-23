@@ -9,7 +9,13 @@ locals {
     values   = ["arn:aws:lambda:${local.aws_region}:${local.aws_account_id}:function:${var.name}-bootstrap"]
   }]
 
+  bootstrap_code_sha256 = sha256(join("", [
+    filesha256("${path.module}/bootstrap/handler.py"),
+    filesha256("${path.module}/bootstrap/requirements.txt"),
+  ]))
+
   bootstrap_config = {
+    code_sha256   = local.bootstrap_code_sha256
     secret_prefix = "${var.name}/target-credentials/"
     ecs_cluster   = var.name
     groups = {

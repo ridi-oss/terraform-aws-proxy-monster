@@ -14,6 +14,7 @@ import re
 import secrets
 import ssl
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Never
 
 import boto3
@@ -206,6 +207,29 @@ class MasterCredential:
 
 with open(BOOTSTRAP_CONFIG, encoding="utf-8") as _config_file:
     _raw: dict[str, Any] = json.load(_config_file)
+
+
+def _code_sha256() -> str:
+    """Digest of the code files the module hashes at plan time."""
+    here = Path(__file__).parent
+    digests = [
+        hashlib.sha256((here / name).read_bytes()).hexdigest()
+        for name in ("handler.py", "requirements.txt")
+    ]
+    return hashlib.sha256("".join(digests).encode()).hexdigest()
+
+
+def _check_release(raw: dict[str, Any]) -> None:
+    """Refuse settings written by a module release other than the one this code came from."""
+    expected = raw.get("code_sha256")
+    if expected is not None and expected != _code_sha256():
+        raise BootstrapError(
+            "the bootstrap code and its settings come from different module releases;"
+            " build the layer from the release that ?ref= pins"
+        )
+
+
+_check_release(_raw)
 CONFIG = Config(
     secret_prefix=_raw["secret_prefix"],
     ecs_cluster=_raw["ecs_cluster"],

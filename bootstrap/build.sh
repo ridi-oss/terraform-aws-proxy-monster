@@ -5,8 +5,16 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 LAYER_ROOT=""
 PAYLOAD="$SCRIPT_DIR/../.build/payload"
-if [ "${1:-}" = "--layer" ]; then
-  mkdir -p "${2:?usage: build.sh --layer <dir>}"
+if [ "$#" -gt 0 ]; then
+  if [ "$1" != "--layer" ] || [ "$#" -ne 2 ] || [ -z "$2" ]; then
+    echo "usage: build.sh --layer <dir>" >&2
+    exit 2
+  fi
+  if [ -e "$2/python" ]; then
+    echo "$2/python already exists; remove it or pass another directory" >&2
+    exit 1
+  fi
+  mkdir -p "$2"
   LAYER_ROOT=$(cd "$2" && pwd)
   PAYLOAD="$LAYER_ROOT/python"
 fi
@@ -56,7 +64,7 @@ fi
     --require-hashes \
     -r "$SCRIPT_DIR/requirements.txt"
 
-  cp "$SCRIPT_DIR/handler.py" "$PAYLOAD/"
+  cp "$SCRIPT_DIR/handler.py" "$SCRIPT_DIR/requirements.txt" "$PAYLOAD/"
 
   if [ -n "$LAYER_ROOT" ]; then
     rm -f "$PAYLOAD/.lock"
