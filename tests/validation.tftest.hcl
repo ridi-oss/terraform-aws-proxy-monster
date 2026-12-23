@@ -132,6 +132,58 @@ run "postgres_group_needs_no_host_pattern" {
   }
 }
 
+run "bootstrap_without_a_layer_builds_its_code" {
+  command = plan
+  variables {
+    datasources = {
+      app = { engine = "postgres", wire_port = 40001, credential_group = "app", target = { host = "app.cluster-x.us-east-1.rds.amazonaws.com", port = 5432, db = "app" } }
+    }
+    target_credential_groups = {
+      app = {
+        aws_account_id = "222222222222", aws_account_alias = "data", rds_kind = "cluster", rds_identifier = "app"
+        engine         = "postgres", database = "app", schemas = ["public"]
+      }
+    }
+  }
+  assert {
+    condition     = length(data.external.bootstrap_build) == 1 && length(data.http.rds_ca_bundle) == 1 && length(data.archive_file.bootstrap[0].source) == 0
+    error_message = "Without a layer the package must come from build.sh."
+  }
+}
+
+run "bootstrap_layer_leaves_only_the_settings_in_the_package" {
+  command = plan
+  variables {
+    datasources = {
+      app = { engine = "postgres", wire_port = 40001, credential_group = "app", target = { host = "app.cluster-x.us-east-1.rds.amazonaws.com", port = 5432, db = "app" } }
+    }
+    target_credential_groups = {
+      app = {
+        aws_account_id = "222222222222", aws_account_alias = "data", rds_kind = "cluster", rds_identifier = "app"
+        engine         = "postgres", database = "app", schemas = ["public"]
+      }
+    }
+    bootstrap_layer_arn = "arn:aws:lambda:us-east-1:111111111111:layer:proxy-monster-bootstrap:3"
+  }
+  assert {
+    condition     = length(data.external.bootstrap_build) == 0 && length(data.http.rds_ca_bundle) == 0
+    error_message = "With a layer the plan must neither build nor download anything."
+  }
+  assert {
+    condition     = one(data.archive_file.bootstrap[0].source).filename == "bootstrap-config.json" && one(data.archive_file.bootstrap[0].source).content == jsonencode(local.bootstrap_config)
+    error_message = "With a layer the package must hold the settings file alone."
+  }
+}
+
+run "bootstrap_layer_without_a_version_is_rejected" {
+  command = plan
+  variables {
+    datasources         = {}
+    bootstrap_layer_arn = "arn:aws:lambda:us-east-1:111111111111:layer:proxy-monster-bootstrap"
+  }
+  expect_failures = [var.bootstrap_layer_arn]
+}
+
 run "mysql_group_needs_host_pattern" {
   command = plan
   variables {

@@ -77,7 +77,7 @@ module "bootstrap_sg" {
 }
 
 data "http" "rds_ca_bundle" {
-  count = local.bootstrap_enabled ? 1 : 0
+  count = local.bootstrap_builds_code ? 1 : 0
 
   url = "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
 
@@ -99,7 +99,7 @@ data "http" "rds_ca_bundle" {
 # four orders of magnitude more headroom, and a config change stays one atomic code deployment that
 # the seal-audit rule already watches (UpdateFunctionCode), which an SSM or S3 hand-off would not.
 data "external" "bootstrap_build" {
-  count = local.bootstrap_enabled ? 1 : 0
+  count = local.bootstrap_builds_code ? 1 : 0
 
   program = ["bash", "${path.module}/bootstrap/build.sh"]
 
@@ -113,8 +113,17 @@ data "archive_file" "bootstrap" {
   count = local.bootstrap_enabled ? 1 : 0
 
   type        = "zip"
-  source_dir  = data.external.bootstrap_build[0].result.payload_dir
+  source_dir  = local.bootstrap_builds_code ? data.external.bootstrap_build[0].result.payload_dir : null
   output_path = "${path.module}/.build/bootstrap.zip"
+
+  dynamic "source" {
+    for_each = local.bootstrap_builds_code ? [] : [jsonencode(local.bootstrap_config)]
+
+    content {
+      content  = source.value
+      filename = "bootstrap-config.json"
+    }
+  }
 }
 
 module "bootstrap" {
@@ -127,6 +136,7 @@ module "bootstrap" {
   handler       = "handler.handler"
   runtime       = "python3.14"
   architectures = ["arm64"]
+  layers        = var.bootstrap_layer_arn == null ? null : [var.bootstrap_layer_arn]
 
   create_package         = false
   local_existing_package = data.archive_file.bootstrap[0].output_path

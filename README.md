@@ -63,9 +63,22 @@ provisioned by the bootstrap Lambda).
 
 ## Requirements
 
-Terraform `~> 1.13`, AWS provider `~> 6.0`. Building the bootstrap Lambda
+Terraform `~> 1.13`, AWS provider `~> 6.0`. By default, building the bootstrap Lambda
 payload runs `bootstrap/build.sh` at plan time, which needs `bash`, `curl`,
 `tar`, `sha256sum`, and `python3` (it fetches a pinned `uv`).
+
+To plan without that build, publish the code as a Lambda layer and pass its version ARN:
+
+```sh
+bootstrap/build.sh --layer layer
+(cd layer && zip -qrX ../layer.zip python)
+aws lambda publish-layer-version --layer-name proxy-monster-bootstrap \
+  --compatible-runtimes python3.14 --compatible-architectures arm64 --zip-file fileb://layer.zip
+```
+
+With `bootstrap_layer_arn` set, Terraform packages only the settings, and a settings change still
+updates the function in place. Build the layer from the same release that `?ref=` pins, and change
+both together: the handler refuses settings it does not know.
 
 ## Versioning
 

@@ -57,6 +57,21 @@ variable "bootstrap_client_host_pattern" {
   }
 }
 
+variable "bootstrap_layer_arn" {
+  type        = string
+  description = <<-EOT
+    Versioned ARN of a Lambda layer holding the bootstrap code, built with bootstrap/build.sh --layer
+    from the same module release as ref. The function package then carries only the settings, and the
+    plan runs no build and downloads nothing. Null builds the code at plan time.
+  EOT
+  default     = null
+
+  validation {
+    condition     = var.bootstrap_layer_arn == null || can(regex("^arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:layer:[A-Za-z0-9_-]+:[0-9]+$", var.bootstrap_layer_arn))
+    error_message = "bootstrap_layer_arn must be a layer version ARN ending in :<version>."
+  }
+}
+
 variable "bootstrap_security_group_ids" {
   type        = list(string)
   description = "Extra security groups on the bootstrap function's ENIs, for backend reachability (e.g. a group the target DB already admits)."

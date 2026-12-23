@@ -24,9 +24,12 @@ LOGGER = logging.getLogger()
 LOGGER.setLevel(logging.INFO)
 
 RDS_CA_BUNDLE = os.path.join(os.path.dirname(__file__), "rds-global-bundle.pem")
-# Written into the deployment package by build.sh: the group set outgrew what
-# UpdateFunctionConfiguration accepts in an environment variable.
-BOOTSTRAP_CONFIG = os.path.join(os.path.dirname(__file__), "bootstrap-config.json")
+# Shipped in the function package, even when this file comes from a layer: the group set outgrew
+# what UpdateFunctionConfiguration accepts in an environment variable.
+BOOTSTRAP_CONFIG = os.path.join(
+    os.environ.get("LAMBDA_TASK_ROOT", os.path.dirname(__file__)),
+    "bootstrap-config.json",
+)
 
 BARE_IDENTIFIER = re.compile(r"\A[A-Za-z0-9_]{1,64}\Z")
 # The leading octet is required so the pattern cannot be a bare "%".

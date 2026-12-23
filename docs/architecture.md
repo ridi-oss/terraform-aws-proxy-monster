@@ -27,7 +27,7 @@ admits callers outside the VPC CIDR.
 | `s3.tf` | Audit export bucket with Object Lock (`audit_lock_mode`, `audit_retention_days`) |
 | `kms.tf` | Keys: audit signer, target credentials, one `rds-admin/<alias>` per target account |
 | `secrets.tf` | Secrets Manager entries (generated or empty shells, see below) |
-| `bootstrap.tf` + `bootstrap/` | Python Lambda that provisions the proxy's DB account on each target; seal-audit log, metric, and alarm |
+| `bootstrap.tf` + `bootstrap/` | Python Lambda that provisions the proxy's DB account on each target, its code built at plan time or taken from `bootstrap_layer_arn`; seal-audit log, metric, and alarm |
 | `modules/bootstrap-reader` | IAM role applied in each target account; lets the Lambda read RDS-managed master secrets |
 
 ## Inputs the caller brings

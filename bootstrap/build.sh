@@ -3,7 +3,13 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+LAYER_ROOT=""
 PAYLOAD="$SCRIPT_DIR/../.build/payload"
+if [ "${1:-}" = "--layer" ]; then
+  mkdir -p "${2:?usage: build.sh --layer <dir>}"
+  LAYER_ROOT=$(cd "$2" && pwd)
+  PAYLOAD="$LAYER_ROOT/python"
+fi
 UV_VERSION=0.11.24
 
 # In the repo, not fetched: a digest served by the artifact's own host proves nothing.
@@ -12,7 +18,10 @@ UV_SHA256_aarch64=e22c66d36a0098b17cff80a8647e0b8c58202af899d4e9eb820fc7ad126435
 UV_SHA256_darwin_arm64=7578c6087c5cd76981732b1f5d126248101faebdf81016ba780a65ce03653cdf
 
 # Before any subprocess can inherit this stdin.
-QUERY=$(cat)
+QUERY=""
+if [ -z "$LAYER_ROOT" ]; then
+  QUERY=$(cat)
+fi
 
 {
   if [ "$(uv --version 2>/dev/null | awk '{print $2}' || true)" != "$UV_VERSION" ]; then
@@ -49,9 +58,14 @@ QUERY=$(cat)
 
   cp "$SCRIPT_DIR/handler.py" "$PAYLOAD/"
 
-  # One read of stdin writes both query-carried files; sort_keys keeps the archive bytes stable
-  # across plans, so an unchanged config never shows up as a code change.
-  printf '%s' "$QUERY" | python3 -c '
+  if [ -n "$LAYER_ROOT" ]; then
+    rm -f "$PAYLOAD/.lock"
+    curl -fsSL -o "$PAYLOAD/rds-global-bundle.pem" \
+      "https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem"
+  else
+    # One read of stdin writes both query-carried files; sort_keys keeps the archive bytes stable
+    # across plans, so an unchanged config never shows up as a code change.
+    printf '%s' "$QUERY" | python3 -c '
 import json, sys
 
 query = json.load(sys.stdin)
@@ -63,9 +77,12 @@ with open(f"{payload}/rds-global-bundle.pem", "w") as pem:
 with open(f"{payload}/bootstrap-config.json", "w") as config:
     json.dump(json.loads(query["bootstrap_config"]), config, sort_keys=True)
 ' "$PAYLOAD"
+  fi
   grep -q -- "-----BEGIN CERTIFICATE-----" "$PAYLOAD/rds-global-bundle.pem"
 
   find "$PAYLOAD" -exec touch -h -t 200001010000 {} +
 } >&2
 
-printf '{"payload_dir":"%s"}\n' "$PAYLOAD"
+if [ -z "$LAYER_ROOT" ]; then
+  printf '{"payload_dir":"%s"}\n' "$PAYLOAD"
+fi
