@@ -34,7 +34,8 @@ locals {
 
   bootstrapped = { for key, ds in var.datasources : key => ds if ds.credential_group != null }
 
-  bootstrap_enabled = length(local.bootstrapped) > 0
+  bootstrap_enabled     = length(local.bootstrapped) > 0
+  bootstrap_builds_code = local.bootstrap_enabled && var.bootstrap_layer_arn == null
 
   # Literal ARNs: references close a cycle, and Principal blocks rot on role recreation.
   bootstrap_role_name = "${var.name}-bootstrap"
