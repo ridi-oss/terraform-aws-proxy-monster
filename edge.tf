@@ -3,6 +3,7 @@ locals {
   edge_enabled    = local.tailscale_edge != null
   edge_task_size  = coalesce(var.edge_task_size, local.edge_enabled ? { cpu = 512, memory = 1024 } : { cpu = 256, memory = 512 })
   edge_cert_dir   = "/certs"
+  edge_caddy_user = "65532:65532"
   edge_https_port = 8443
   edge_http_port  = 8880
   edge_health     = 8881
