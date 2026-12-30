@@ -640,6 +640,30 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.assertEqual(self.memberships(group), [])
         self.assert_master_keeps_only_its_admin_row()
 
+    def test_direct_provision_strips_a_membership_an_owner_it_only_administers_granted(
+        self,
+    ):
+        self.addCleanup(self.drop_master_self_grants)
+        group = self.direct_group()
+        self.provision(group, master="direct_master")
+        self.superuser(
+            "CREATE ROLE lent_role NOLOGIN",
+            "GRANT lent_role TO direct_master WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            "GRANT lent_role TO app_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE",
+            f"GRANT lent_role TO {group.username} GRANTED BY app_owner",
+        )
+        self.addCleanup(
+            self.superuser,
+            f"REVOKE lent_role FROM {group.username} GRANTED BY app_owner",
+            "DROP ROLE lent_role",
+        )
+        self.assertEqual(self.memberships(group), [["lent_role"]])
+
+        self.provision(group, master="direct_master")
+
+        self.assertEqual(self.memberships(group), [])
+        self.assert_master_keeps_only_its_admin_row()
+
     def test_direct_provision_fails_on_a_membership_it_cannot_strip(self):
         self.addCleanup(self.drop_master_self_grants)
         group = self.direct_group()
@@ -648,12 +672,15 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.superuser(f"GRANT app_owner TO {group.username}")
         self.addCleanup(self.superuser, f"REVOKE app_owner FROM {group.username}")
 
-        with self.assertRaises(pg8000.dbapi.DatabaseError) as failure:
+        with self.assertRaises(bootstrap.BootstrapError) as failure:
             self.provision(group, master="direct_master", password="rotated-password")
 
         self.assertEqual(
-            failure.exception.args[0]["M"],
-            'permission denied to revoke privileges granted by role "postgres"',
+            str(failure.exception),
+            "the master cannot borrow these grantors of memberships the account holds"
+            ' (app_owner from postgres): postgres (permission denied to grant role "postgres"'
+            " [42501]: Only roles with the SUPERUSER attribute may grant roles with the"
+            " SUPERUSER attribute.)",
         )
         self.assertEqual(self.memberships(group), [["app_owner"]])
         self.assertEqual(self.stored_password(group), stored)
@@ -770,7 +797,8 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.assertEqual(
             str(failure.exception),
             "the master cannot borrow these owner roles:"
-            ' reach_owner (permission denied to grant role "reach_owner" [42501])',
+            ' reach_owner (permission denied to grant role "reach_owner" [42501]:'
+            ' Only roles with the ADMIN option on role "reach_owner" may grant this role.)',
         )
         self.assert_absent(group)
 
@@ -799,8 +827,10 @@ class PostgresRoleIntegrationTest(unittest.TestCase):
         self.assertRegex(
             str(failure.exception),
             r"^the master cannot borrow these owner roles:"
-            r' stuck_a \((no possible grantors \[XX000\]|permission denied to grant role "stuck_a" \[42501\])\);'
-            r' stuck_z \(permission denied to grant role "stuck_z" \[42501\]\)$',
+            r' stuck_a \((no possible grantors \[XX000\]|permission denied to grant role "stuck_a" \[42501\]'
+            r': Only roles with the ADMIN option on role "stuck_a" may grant this role\.)\);'
+            r' stuck_z \(permission denied to grant role "stuck_z" \[42501\]'
+            r': Only roles with the ADMIN option on role "stuck_z" may grant this role\.\)$',
         )
         self.assert_absent(group)
         self.assertEqual(
