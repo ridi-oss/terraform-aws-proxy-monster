@@ -2,6 +2,8 @@ import unittest
 from dataclasses import replace
 from unittest.mock import MagicMock, mock_open, patch
 
+import pg8000.dbapi
+
 with patch(
     "builtins.open",
     mock_open(read_data='{"secret_prefix": "", "ecs_cluster": "", "groups": {}}'),
@@ -286,6 +288,115 @@ class PostgresGrantsTest(unittest.TestCase):
                         if s.startswith("ALTER ROLE") and "SCRAM-SHA-256$" in s
                     ]
                 )
+
+
+class BorrowCursor:
+    def __init__(self, usable, errors):
+        self.usable = usable
+        self.errors = errors
+        self.sql = []
+        self.parameters: tuple = ()
+
+    def execute(self, sql, parameters=()):
+        self.sql.append(sql)
+        self.parameters = parameters
+        for owner, detail in self.errors.items():
+            if sql.startswith("GRANT") and owner in sql:
+                raise pg8000.dbapi.DatabaseError(detail)
+
+    def fetchone(self):
+        if "pg_has_role" in self.sql[-1]:
+            return (self.parameters[0] in self.usable,)
+        return (0,)
+
+    def fetchall(self):
+        return []
+
+    def grants(self):
+        return [s for s in self.sql if s.startswith("GRANT")]
+
+
+class PostgresBorrowTest(unittest.TestCase):
+    def test_an_owner_already_usable_does_not_buy_a_refused_owner_a_second_grant(
+        self,
+    ):
+        cursor = BorrowCursor(
+            usable={"usable"},
+            errors={
+                "refused": {
+                    "C": "42501",
+                    "M": 'permission denied to grant role "refused"',
+                }
+            },
+        )
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "refused"):
+            bootstrap._borrow_roles(cursor, {"usable", "refused"})
+        self.assertEqual(len(cursor.grants()), 1)
+
+    def test_a_grant_that_leaves_the_owner_unusable_names_it_and_is_not_progress(
+        self,
+    ):
+        cursor = BorrowCursor(
+            usable=set(),
+            errors={
+                "refused": {
+                    "C": "42501",
+                    "M": 'permission denied to grant role "refused"',
+                }
+            },
+        )
+        with self.assertRaisesRegex(
+            bootstrap.BootstrapError,
+            r"noinherit \(the membership the master holds does not inherit its privileges\)",
+        ):
+            bootstrap._borrow_roles(cursor, {"noinherit", "refused"})
+        self.assertEqual(len(cursor.grants()), 2)
+
+    def test_a_refusal_keeps_the_detail_line_the_server_sent(self):
+        cursor = BorrowCursor(
+            usable=set(),
+            errors={
+                "refused": {
+                    "C": "42501",
+                    "M": 'permission denied to grant role "refused"',
+                    "D": "Only roles with the SUPERUSER attribute may grant roles"
+                    " with the SUPERUSER attribute.",
+                }
+            },
+        )
+        with self.assertRaises(bootstrap.BootstrapError) as failure:
+            bootstrap._borrow_roles(cursor, {"refused"})
+        self.assertEqual(
+            str(failure.exception),
+            "the master cannot borrow these owner roles: refused"
+            ' (permission denied to grant role "refused" [42501]:'
+            " Only roles with the SUPERUSER attribute may grant roles"
+            " with the SUPERUSER attribute.)",
+        )
+
+    def test_owner_creation_names_the_version_it_needs_before_it_creates_anything(
+        self,
+    ):
+        cursor = MagicMock()
+        cursor.fetchone.return_value = (150004,)
+        group = make_group(
+            "postgres", postgres_role="app_owner", postgres_role_create=True
+        )
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "version 16 or newer"):
+            bootstrap._create_postgres_owner(cursor, group)
+        self.assertEqual(
+            [call.args[0] for call in cursor.execute.call_args_list],
+            ["SELECT current_setting('server_version_num')::int"],
+        )
+
+    def test_an_error_that_is_not_a_refusal_is_raised_as_it_came(self):
+        detail = {"C": "55P03", "M": "canceling statement due to lock timeout"}
+        cursor = BorrowCursor(usable=set(), errors={"busy": detail})
+        with self.assertRaises(pg8000.dbapi.DatabaseError) as failure:
+            bootstrap._borrow_roles(cursor, {"busy", "other"})
+        self.assertEqual(failure.exception.args[0], detail)
+        self.assertEqual(len(cursor.grants()), 1)
+        self.assertNotIn("ROLLBACK TO SAVEPOINT borrow_role", cursor.sql)
 
 
 if __name__ == "__main__":

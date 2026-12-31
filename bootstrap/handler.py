@@ -124,10 +124,10 @@ POSTGRES_DEFAULT_ACL_OBJECTS = {
     "n": "SCHEMAS",
 }
 
-# Whether the master already holds a membership in a role directly, whatever that membership
-# inherits. pg_has_role reads the inherited privilege, which is the narrower question.
-POSTGRES_DIRECT_MEMBERSHIP_SQL = (
-    "SELECT 1 FROM pg_auth_members"
+# How many membership rows the master holds in a role directly (one per grantor since 16), whatever
+# they inherit. pg_has_role reads the inherited privilege, which is the narrower question.
+POSTGRES_DIRECT_MEMBERSHIP_GRANTORS_SQL = (
+    "SELECT pg_get_userbyid(grantor) FROM pg_auth_members"
     " WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = %s)"
     " AND member = (SELECT oid FROM pg_roles WHERE rolname = CURRENT_USER)"
 )
@@ -864,20 +864,12 @@ def _provision_postgres(
                     f'ALTER ROLE "{username}" WITH LOGIN NOCREATEDB NOCREATEROLE'
                     + _password_clause(password)
                 )
-                cursor.execute(
-                    "SELECT pg_get_userbyid(roleid) FROM pg_auth_members"
-                    " WHERE member = (SELECT oid FROM pg_roles WHERE rolname = %s)",
-                    (username,),
-                )
-                for (member_of,) in cursor.fetchall():
-                    cursor.execute(
-                        f'REVOKE {_quote_ident(member_of)} FROM "{username}"'
-                    )
+                _revoke_memberships(cursor, username)
             cursor.execute(
                 f'GRANT CONNECT ON DATABASE "{group.database}" TO "{username}"'
             )
+            owners_by_schema = {}
             for schema in group.schemas:
-                cursor.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{username}"')
                 table_owners = _schema_owners(cursor, schema) - {master.username}
                 # Kept apart from the table owners: a role owning only a sequence today must not
                 # collect a default privilege on the tables it creates later.
@@ -886,7 +878,17 @@ def _provision_postgres(
                     if grant_sequences
                     else set()
                 )
-                borrowed = _borrow_roles(cursor, table_owners | sequence_owners)
+                owners_by_schema[schema] = (table_owners, sequence_owners)
+            borrowed = _borrow_roles(
+                cursor,
+                {
+                    owner
+                    for table_owners, sequence_owners in owners_by_schema.values()
+                    for owner in table_owners | sequence_owners
+                },
+            )
+            for schema, (table_owners, sequence_owners) in owners_by_schema.items():
+                cursor.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{username}"')
                 cursor.execute(
                     f'GRANT {privileges} ON ALL TABLES IN SCHEMA "{schema}" TO "{username}"'
                 )
@@ -918,15 +920,43 @@ def _provision_postgres(
                             f' IN SCHEMA "{schema}"'
                             f' GRANT USAGE ON SEQUENCES TO "{username}"'
                         )
-                # Unwind only what this run added, so a pre-existing membership survives.
-                for owner in borrowed:
-                    cursor.execute(f"REVOKE {_quote_ident(owner)} FROM CURRENT_USER")
+            # Unwind only what this run added, so a pre-existing membership survives.
+            _return_roles(cursor, borrowed)
             grants, after = _postgres_grants(cursor, username, grant_sequences)
             connection.commit()
         except BaseException:
             connection.rollback()
             raise
         return grants, [] if before is None else sorted(after - before)
+
+
+def _revoke_memberships(cursor: Any, username: str) -> None:
+    """Strip every role the account is a member of, including a row another grantor recorded."""
+    cursor.execute(
+        "SELECT DISTINCT pg_get_userbyid(roleid) FROM pg_auth_members"
+        " WHERE member = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+        (username,),
+    )
+    for (member_of,) in cursor.fetchall():
+        cursor.execute(f'REVOKE {_quote_ident(member_of)} FROM "{username}"')
+    cursor.execute(
+        "SELECT pg_get_userbyid(roleid), pg_get_userbyid(grantor) FROM pg_auth_members"
+        " WHERE member = (SELECT oid FROM pg_roles WHERE rolname = %s)",
+        (username,),
+    )
+    remaining = cursor.fetchall()
+    held = ", ".join(f"{member_of} from {grantor}" for member_of, grantor in sorted(remaining))
+    borrowed = _borrow_roles(
+        cursor,
+        {grantor for _, grantor in remaining},
+        f"grantors of memberships the account holds ({held})",
+    )
+    for member_of, grantor in remaining:
+        cursor.execute(
+            f'REVOKE {_quote_ident(member_of)} FROM "{username}"'
+            f" GRANTED BY {_quote_ident(grantor)}"
+        )
+    _return_roles(cursor, borrowed)
 
 
 def _postgres_grants(
@@ -972,11 +1002,15 @@ def _password_clause(password: Secret) -> str:
     return f" PASSWORD '{_scram_verifier(password)}'"
 
 
+def _require_role_inheritance(version: int) -> None:
+    if version < 160000:
+        raise BootstrapError("PostgreSQL role inheritance requires version 16 or newer")
+
+
 def _postgres_role_state(cursor: Any) -> dict[str, Any]:
     cursor.execute("SELECT CURRENT_USER, current_setting('server_version_num')::int")
     current_user, version = cursor.fetchone()
-    if version < 160000:
-        raise BootstrapError("PostgreSQL role inheritance requires version 16 or newer")
+    _require_role_inheritance(version)
     cursor.execute(
         "SELECT rolname, rolcanlogin, rolsuper, rolcreaterole, rolcreatedb,"
         " rolreplication, rolbypassrls FROM pg_catalog.pg_roles ORDER BY rolname"
@@ -1158,6 +1192,8 @@ def _create_postgres_owner(cursor: Any, group: Group) -> list[str]:
     """
     if group.postgres_role is None:
         raise BootstrapError("postgres_role_create needs postgres_role")
+    cursor.execute("SELECT current_setting('server_version_num')::int")
+    _require_role_inheritance(cursor.fetchone()[0])
     role = _quote_ident(group.postgres_role)
     created = []
     cursor.execute("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s", (group.postgres_role,))
@@ -1180,16 +1216,27 @@ def _create_postgres_owner(cursor: Any, group: Group) -> list[str]:
         if cursor.fetchone() is None:
             missing.append(schema)
     if missing:
-        # AUTHORIZATION needs SET ROLE on the owner. CREATE ROLE left the master an ADMIN-only
-        # membership, so this GRANT adds a second row (grantor = master) rather than updating it;
-        # the REVOKE names that grantor so only this row goes and the ADMIN row stays. On failure
-        # the caller's rollback drops the grant, and a REVOKE in the aborted transaction would
-        # replace the real error.
-        cursor.execute(f"GRANT {role} TO CURRENT_USER WITH SET TRUE, INHERIT FALSE")
+        # AUTHORIZATION needs SET ROLE on the owner, and CREATE ROLE left the master an ADMIN-only
+        # membership. This GRANT adds a row beside that one, or turns SET on in a row of the same
+        # grantor, and the end of the block undoes whichever happened. On failure the caller's
+        # rollback drops the grant, and a REVOKE in the aborted transaction would replace the real
+        # error.
+        cursor.execute(
+            "SELECT pg_has_role(CURRENT_USER, %s, 'SET')", (group.postgres_role,)
+        )
+        lends_set = not cursor.fetchone()[0]
+        if lends_set:
+            grantors_before = _membership_grantors(cursor, group.postgres_role)
+            cursor.execute(f"GRANT {role} TO CURRENT_USER WITH SET TRUE")
         for schema in missing:
             cursor.execute(f"CREATE SCHEMA {_quote_ident(schema)} AUTHORIZATION {role}")
             created.append(f"CREATE SCHEMA {schema} OWNER {group.postgres_role}")
-        cursor.execute(f"REVOKE {role} FROM CURRENT_USER GRANTED BY CURRENT_USER")
+        if lends_set:
+            added = _membership_grantors(cursor, group.postgres_role) - grantors_before
+            if added:
+                _return_roles(cursor, [(group.postgres_role, grantor) for grantor in sorted(added)])
+            else:
+                cursor.execute(f"GRANT {role} TO CURRENT_USER WITH SET FALSE")
     for schema in group.schemas:
         cursor.execute(
             "SELECT pg_get_userbyid(nspowner) FROM pg_catalog.pg_namespace WHERE nspname = %s",
@@ -1232,7 +1279,9 @@ def _borrowable(rows: list[Any]) -> set[str]:
     return {row[0] for row in rows} - {"pg_database_owner"}
 
 
-def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
+def _borrow_roles(
+    cursor: Any, owners: set[str], kind: str = "owner roles"
+) -> list[tuple[str, str]]:
     """Take membership in the owners this master lacks, so a schema-wide GRANT can speak for them.
 
     A GRANT expands per relation and each one is checked against its own owner, so a master that
@@ -1240,19 +1289,72 @@ def _borrow_roles(cursor: Any, owners: set[str]) -> list[str]:
     without this. Borrowing needs ADMIN OPTION on the role, which is the master's real bar.
     """
     borrowed = []
-    for owner in sorted(owners):
-        cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
-        if cursor.fetchone()[0]:
-            continue
-        # A NOINHERIT membership confers no USAGE, so this point is also reached with the membership
-        # already in place. GRANT then updates it rather than adding one, and revoking it at the end
-        # would delete what this run never created.
-        cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_SQL, (owner,))
-        held = cursor.fetchone() is not None
-        cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
-        if not held:
-            borrowed.append(owner)
+    pending = sorted(owners)
+    while pending:
+        refusals = {}
+        granted = False
+        for owner in pending:
+            cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
+            if cursor.fetchone()[0]:
+                continue
+            # A NOINHERIT membership confers no USAGE, so this point is also reached with a row
+            # in place. GRANT leaves a row of its own grantor unchanged but adds one beside another
+            # grantor's, so only a new row is this run's to revoke.
+            grantors_before = _membership_grantors(cursor, owner)
+            refusal = _try_borrow(cursor, owner)
+            if refusal is not None:
+                refusals[owner] = refusal
+                continue
+            added = _membership_grantors(cursor, owner) - grantors_before
+            borrowed.extend((owner, grantor) for grantor in sorted(added))
+            cursor.execute("SELECT pg_has_role(CURRENT_USER, %s, 'USAGE')", (owner,))
+            if cursor.fetchone()[0]:
+                granted = True
+            else:
+                refusals[owner] = "the membership the master holds does not inherit its privileges"
+        if refusals and not granted:
+            raise BootstrapError(
+                f"the master cannot borrow these {kind}: "
+                + "; ".join(f"{owner} ({why})" for owner, why in refusals.items())
+            )
+        pending = list(refusals)
     return borrowed
+
+
+def _membership_grantors(cursor: Any, role: str) -> set[str]:
+    cursor.execute(POSTGRES_DIRECT_MEMBERSHIP_GRANTORS_SQL, (role,))
+    return {row[0] for row in cursor.fetchall()}
+
+
+def _return_roles(cursor: Any, borrowed: list[tuple[str, str]]) -> None:
+    """Revoke the membership rows this run added, newest first, each by the grantor that holds it."""
+    for role, grantor in reversed(borrowed):
+        cursor.execute(
+            f"REVOKE {_quote_ident(role)} FROM CURRENT_USER GRANTED BY {_quote_ident(grantor)}"
+        )
+
+
+def _try_borrow(cursor: Any, owner: str) -> str | None:
+    """GRANT the owner to the master, or undo the attempt and return why the server refused it."""
+    refusal = None
+    cursor.execute("SAVEPOINT borrow_role")
+    try:
+        cursor.execute(f"GRANT {_quote_ident(owner)} TO CURRENT_USER")
+    except pg8000.dbapi.DatabaseError as exc:
+        detail = exc.args[0] if exc.args else None
+        if not isinstance(detail, dict) or not _is_grant_refusal(detail):
+            raise
+        cursor.execute("ROLLBACK TO SAVEPOINT borrow_role")
+        refusal = f"{detail.get('M')} [{detail.get('C')}]"
+        if detail.get("D"):
+            refusal += f": {detail['D']}"
+    cursor.execute("RELEASE SAVEPOINT borrow_role")
+    return refusal
+
+
+def _is_grant_refusal(detail: dict[str, Any]) -> bool:
+    """Whether the server refused the GRANT for want of ADMIN, as opposed to a timeout or a lock."""
+    return detail.get("C") == "42501" or detail.get("M") == "no possible grantors"
 
 
 def _publish(group: Group, password: Secret) -> list[str]:
